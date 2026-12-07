@@ -64,7 +64,6 @@ export interface RenderExportModalProps {
   theme: ColorThemeKey;
   colorMix: WaveformColorMix;
   bassIntensity: number;
-  fps: FpsOption;
   waveformLayout: WaveformLayoutConfig;
   driveNeedsAuth?: boolean;
   driveAccessToken?: string | null;
@@ -110,7 +109,6 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   theme,
   colorMix,
   bassIntensity,
-  fps,
   waveformLayout,
   driveNeedsAuth = true,
   driveAccessToken = null,
@@ -118,7 +116,8 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   onDriveSignIn,
   onDriveRequireReauth,
 }) => {
-  const [resolutionScale, setResolutionScale] = useState<'1080p' | '720p'>('1080p');
+  const [resolutionScale, setResolutionScale] = useState<'1080p' | '720p'>('720p');
+  const [renderFps, setRenderFps] = useState<FpsOption>(30);
   const [status, setStatus] = useState<RenderStatus>('idle');
   const [progressPct, setProgressPct] = useState(0);
   const [statusText, setStatusText] = useState('');
@@ -196,7 +195,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   };
 
   const getOutputFileName = (ext: string) =>
-    `miximage_${ratio.replace(':', 'x')}_${showWaveform ? style : 'no_wave'}_${fps}fps.${ext}`;
+    `miximage_${ratio.replace(':', 'x')}_${showWaveform ? style : 'no_wave'}_${renderFps}fps.${ext}`;
 
   const handleSaveToDrive = async (mode: 'check' | 'new' | 'overwrite' = 'check') => {
     const blob = renderedBlobRef.current;
@@ -286,7 +285,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
 
     try {
       await drawFrameAt(0);
-      const canvasStream = renderCanvas.captureStream(fps);
+      const canvasStream = renderCanvas.captureStream(renderFps);
       audioContext = new AudioContextConstructor();
       await audioContext.resume();
 
@@ -314,7 +313,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
 
       const chunks: Blob[] = [];
       let recorderError: Error | null = null;
-      const frameIntervalMs = Math.max(15, Math.round(1000 / fps));
+      const frameIntervalMs = Math.max(15, Math.round(1000 / renderFps));
 
       const stopAll = () => {
         if (frameTimerId !== null) {
@@ -463,9 +462,9 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
       setStatusText('กำลังเตรียมข้อมูลคลื่นความถี่เบสและตัวเข้ารหัส MP4...');
 
       const dsp: DspAnalysisResult =
-        cachedDsp && cachedDsp.fps === fps
+        cachedDsp && cachedDsp.fps === renderFps
           ? cachedDsp
-          : analyzeAudioSamples(audioSamples, audioSampleRate, fps, 64);
+          : analyzeAudioSamples(audioSamples, audioSampleRate, renderFps, 64);
 
       if (dsp.totalFrames <= 0) {
         throw new Error('ไฟล์เสียงไม่มีความยาวที่ใช้เรนเดอร์ได้');
@@ -484,7 +483,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
           setStatusText('กำลังเตรียมเฟรมวิดีโอลูปบนเครื่อง (0%)...');
           const cache = await extractVideoLoopFrames({
             videoUrl: videoSrc,
-            fps,
+            fps: renderFps,
             maxDim: Math.max(outW, outH),
             quality: 0.92,
             signal: controller.signal,
@@ -567,7 +566,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
         outputBlob = await exportVideoWithWebCodecs({
           width: outW,
           height: outH,
-          fps,
+          fps: renderFps,
           videoBitrate,
           startTimeSec: clampedStartTime,
           durationSec,
@@ -834,10 +833,34 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
                         resolutionScale === '720p' ? 'text-slate-300' : 'text-engraved-sub'
                       }`}
                     >
-                      เรนเดอร์เร็วขึ้น 2 เท่า
+                      เรนเดอร์เร็วขึ้น เหมาะกับคลิปยาว
                     </div>
                   </button>
                 </div>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-2 border-t border-slate-500/35">
+                <span className="text-xs font-bold text-engraved">FPS สำหรับไฟล์ที่ส่งออก</span>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {([30, 60] as FpsOption[]).map((option) => (
+                    <button
+                      key={option}
+                      type="button"
+                      onClick={() => setRenderFps(option)}
+                      aria-pressed={renderFps === option}
+                      className={`px-3 py-2 rounded-2xl text-left transition-all ${
+                        renderFps === option ? 'metal-btn-active' : 'metal-btn-3d'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">
+                        {option} FPS {option === 30 ? '(ส่งออกเร็ว)' : '(ลื่นพิเศษ)'}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-engraved-sub">
+                  คลิปนี้จะสร้างประมาณ {Math.max(1, Math.round(selectedDuration * renderFps)).toLocaleString()} เฟรม
+                </p>
               </div>
             </div>
           )}
@@ -852,7 +875,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
             <span>อัตราส่วน: {ratio}</span>
             <span>จัดวาง: {fitMode}</span>
             <span>ขนาด: {outW}×{outH} px</span>
-            <span>FPS: {fps}</span>
+            <span>FPS: {renderFps}</span>
             <span>คลื่น: {showWaveform ? style : 'ไม่ใส่ (ปิด)'}</span>
             <span>เริ่ม: {formatTime(clampedStartTime)}</span>
             <span>ความยาว: {formatTime(selectedDuration)}</span>

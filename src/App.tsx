@@ -1254,7 +1254,6 @@ function StudioWorkspace() {
         theme={theme}
         colorMix={colorMix}
         bassIntensity={bassIntensity}
-        fps={fps}
         waveformLayout={waveformLayout}
         driveNeedsAuth={driveNeedsAuth}
         driveAccessToken={driveAccessToken}
