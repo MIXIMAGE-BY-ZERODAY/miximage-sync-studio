@@ -98,7 +98,7 @@ const CLASSIC_THEMES = ALL_THEME_LIST.filter((t) => t.category === 'classic');
 const TWOTONE_THEMES = ALL_THEME_LIST.filter((t) => t.category === 'twotone');
 const GRADIENT_THEMES = ALL_THEME_LIST.filter((t) => t.category === 'gradient');
 
-export const ControlRail: React.FC<ControlRailProps> = ({
+export const ControlRail = React.memo<ControlRailProps>(({
   mediaType,
   selectedArtworkId,
   customImageName,
@@ -1178,4 +1178,4 @@ export const ControlRail: React.FC<ControlRailProps> = ({
       </div>
     </aside>
   );
-};
+});

@@ -836,7 +836,7 @@ function StudioWorkspace() {
     [isMuted]
   );
 
-  const handleSelectDemoArtwork = (id: string) => {
+  const handleSelectDemoArtwork = useCallback((id: string) => {
     const found = DEMO_ARTWORKS.find((a) => a.id === id);
     if (!found) return;
     if (loadedVideo && !loadedVideo.paused) {
@@ -847,9 +847,9 @@ function StudioWorkspace() {
     setCustomImageName(null);
     setFitMode('center');
     setImageSrc(found.src);
-  };
+  }, [loadedVideo]);
 
-  const handleUploadImage = (file: File) => {
+  const handleUploadImage = useCallback((file: File) => {
     if (customImgUrlRef.current) {
       URL.revokeObjectURL(customImgUrlRef.current);
     }
@@ -862,9 +862,9 @@ function StudioWorkspace() {
     setSelectedArtworkId('custom');
     setCustomImageName(file.name);
     setImageSrc(url);
-  };
+  }, [loadedVideo]);
 
-  const handleUploadVideo = async (file: File) => {
+  const handleUploadVideo = useCallback(async (file: File) => {
     setVideoAudioError(null);
     setAudioError(null);
 
@@ -916,9 +916,9 @@ function StudioWorkspace() {
         err instanceof Error ? err.message : 'ไม่สามารถเปิดไฟล์วิดีโอนี้ได้'
       );
     }
-  };
+  }, [loadDemoAudio, loadedVideo, stopAudioSource, videoAudioMode]);
 
-  const handleChangeVideoAudioMode = async (nextMode: VideoAudioMode) => {
+  const handleChangeVideoAudioMode = useCallback(async (nextMode: VideoAudioMode) => {
     if (nextMode === videoAudioMode) return;
     setVideoAudioError(null);
 
@@ -994,9 +994,9 @@ function StudioWorkspace() {
     } finally {
       setIsExtractingVideoAudio(false);
     }
-  };
+  }, [audioBufferForRender, audioName, audioSampleRate, audioSamples, decodeMediaFileAudio, isDemoAudio, loadDemoAudio, stopAudioSource, videoAudioMode]);
 
-  const handleUploadAudio = async (file: File) => {
+  const handleUploadAudio = useCallback(async (file: File) => {
     stopAudioSource();
     savedSeparateAudioRef.current = null;
     setVideoAudioMode('mute');
@@ -1032,30 +1032,34 @@ function StudioWorkspace() {
       );
       setIsAnalyzing(false);
     }
-  };
+  }, [decodeMediaFileAudio, stopAudioSource]);
 
-  const handleChangeStyle = (nextStyle: WaveformStyle) => {
+  const handleChangeStyle = useCallback((nextStyle: WaveformStyle) => {
     setStyle(nextStyle);
     if (!hasCustomPosRef.current) {
       const def = getDefaultWaveformLayout(nextStyle);
       setWaveformLayout((prev) => ({ ...prev, posX: def.posX, posY: def.posY }));
     }
-  };
+  }, []);
 
-  const handleChangeTheme = (nextTheme: ColorThemeKey) => {
+  const handleChangeTheme = useCallback((nextTheme: ColorThemeKey) => {
     setTheme(nextTheme);
     setColorMix(getThemeColorMix(nextTheme));
-  };
+  }, []);
 
-  const handleChangeWaveformLayout = (next: WaveformLayoutConfig) => {
+  const handleChangeWaveformLayout = useCallback((next: WaveformLayoutConfig) => {
     hasCustomPosRef.current = true;
     setWaveformLayout(next);
-  };
+  }, []);
 
-  const handleResetWaveformLayout = () => {
+  const handleResetWaveformLayout = useCallback(() => {
     hasCustomPosRef.current = false;
     setWaveformLayout(getDefaultWaveformLayout(style));
-  };
+  }, [style]);
+
+  const handleOpenRenderModal = useCallback(() => setIsRenderModalOpen(true), []);
+  const handleCloseRenderModal = useCallback(() => setIsRenderModalOpen(false), []);
+  const handleOpenGoogleDrive = useCallback(() => setActiveTab('drive'), []);
 
   const handleChangeStartTime = useCallback(
     (nextStart: number) => {
@@ -1094,7 +1098,7 @@ function StudioWorkspace() {
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onOpenRenderModal={() => setIsRenderModalOpen(true)}
+        onOpenRenderModal={handleOpenRenderModal}
         isRendering={false}
         canRender={
           !isAnalyzing &&
@@ -1188,7 +1192,7 @@ function StudioWorkspace() {
                 onChangeFps={setFps}
                 onChangeWaveformLayout={handleChangeWaveformLayout}
                 onResetWaveformLayout={handleResetWaveformLayout}
-                onOpenGoogleDrive={() => setActiveTab('drive')}
+                onOpenGoogleDrive={handleOpenGoogleDrive}
               />
             </div>
           </div>
@@ -1229,7 +1233,7 @@ function StudioWorkspace() {
 
       <RenderExportModal
         isOpen={isRenderModalOpen}
-        onClose={() => setIsRenderModalOpen(false)}
+        onClose={handleCloseRenderModal}
         mediaType={mediaType}
         imageEl={loadedImage}
         videoSrc={videoSrc}

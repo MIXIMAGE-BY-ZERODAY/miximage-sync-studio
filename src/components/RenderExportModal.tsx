@@ -87,7 +87,7 @@ function getAudioContextConstructor(): typeof AudioContext | null {
   return window.AudioContext || browserWindow.webkitAudioContext || null;
 }
 
-export const RenderExportModal: React.FC<RenderExportModalProps> = ({
+export const RenderExportModal = React.memo<RenderExportModalProps>(({
   isOpen,
   onClose,
   mediaType = 'image',
@@ -1021,4 +1021,4 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
       </div>
     </div>
   );
-};
+});

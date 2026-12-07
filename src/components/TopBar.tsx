@@ -20,7 +20,7 @@ const NAV_ITEMS: Array<{ key: WorkspaceTab; label: string }> = [
   { key: 'guide', label: 'คู่มือติดตั้ง' },
 ];
 
-export const TopBar: React.FC<TopBarProps> = ({
+export const TopBar = React.memo<TopBarProps>(({
   activeTab,
   onSelectTab,
   onOpenRenderModal,
@@ -112,4 +112,4 @@ export const TopBar: React.FC<TopBarProps> = ({
       </nav>
     </header>
   );
-};
+});

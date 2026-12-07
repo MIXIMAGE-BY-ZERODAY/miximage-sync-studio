@@ -310,7 +310,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
               onClick={onTogglePlay}
               disabled={isAnalyzing || duration <= 0}
               aria-label={isPlaying ? 'หยุดเล่นชั่วคราว' : 'เล่นพรีวิว'}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl metal-btn-active disabled:opacity-45 disabled:cursor-not-allowed text-sm font-semibold whitespace-nowrap shrink-0 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+              className="inline-flex w-[168px] items-center justify-center gap-2 px-4 py-2 rounded-xl metal-btn-active disabled:opacity-45 disabled:cursor-not-allowed text-sm font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
             >
               {isPlaying ? (
                 <>
@@ -366,7 +366,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
               </span>
             </div>
 
-            <div className="hidden sm:flex items-center gap-2 font-mono tabular-nums text-engraved-sub font-medium">
+            <div className="hidden sm:flex shrink-0 items-center gap-2 whitespace-nowrap font-mono tabular-nums text-engraved-sub font-medium">
               <span>Zoom {zoomFactor.toFixed(2)}x</span>
               <span aria-hidden="true" className="text-slate-500">·</span>
               <span className={isShakeActive ? 'text-amber-900 font-bold' : 'text-engraved-sub'}>
