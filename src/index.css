@@ -1,932 +1,237 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700;800&family=Outfit:wght@400;500;600;700;800;900&family=Noto+Sans+Thai:wght@400;500;600;700;800&display=swap');
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
-/* =====================================================================
-   ZERO DAY — 3D PLASTICINE DESIGN SYSTEM
-   ---------------------------------------------------------------------
-   1. Tokens       : palette remap (Tailwind scales -> clay palette)
-   2. Material     : clay surfaces, bevels, ambient occlusion shadows
-   3. Components   : buttons, cards, inputs, sliders, toggles, tabs, modals
-   4. Motion       : tactile micro-interactions (respects reduced motion)
-   Visual layer only — no component logic depends on anything here.
-   ===================================================================== */
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', 'Noto Sans Thai', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
 
-@theme {
-  --font-sans: "Inter", "Noto Sans Thai", "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Noto Sans Thai", ui-monospace, SFMono-Regular, monospace;
-  --font-display: "Outfit", "Noto Sans Thai", "Inter", sans-serif;
+  html {
+    font-family: var(--font-sans);
+    color-scheme: light;
+  }
 
-  /* ---- Core clay tokens ---------------------------------------- */
-  --color-clay-canvas: #F5F0E6;   /* Warm Ivory  – page */
-  --color-clay-cream: #FFF9EF;    /* Soft Cream  – raised surface */
-  --color-clay-surface: #FFFCF6;  /* Card face */
-  --color-clay-panel: #FAF5EC;    /* Secondary panel */
-  --color-clay-well: #F1EADF;     /* Recessed well / input */
-  --color-clay-sand: #EAE1D3;     /* Warm Sand – dividers, chips */
-  --color-clay-line: #DED3C3;     /* Hairline */
-  --color-clay-ink: #252A27;      /* Deep Charcoal */
-  --color-clay-ink-soft: #51483E; /* Warm Dark Brown */
-  --color-clay-muted: #74695E;    /* Secondary text (AA on cream) */
-  --color-clay-subtle: #8E8476;
-  --color-clay-faint: #A39887;
-  --color-clay-shadow: #51483E;
-  --color-clay-screen: #2A2723;   /* Dark "hardware screen" for video/meters */
-  --color-clay-orange: #F28C35;
-  --color-clay-terracotta: #C96B32;
-  --color-clay-terracotta-ink: #A9531C;
-  --color-clay-amber: #F7BD55;
-  --color-clay-sage: #79AD91;
-  --color-clay-mint: #B9DCC8;
-  --color-clay-lavender: #A995DE;
-  --color-clay-sky: #91C9E8;
-
-  /* Legacy brand tokens (kept for compatibility, re-pointed) */
-  --color-brand-bg: #F5F0E6;
-  --color-brand-surface: #FFFCF6;
-  --color-brand-surface-card: #FAF5EC;
-  --color-brand-accent: #F28C35;
-  --color-brand-accent-bright: #C96B32;
-  --color-brand-accent-dim: rgba(242, 140, 53, 0.14);
-  --color-brand-violet: #8A73CC;
-  --color-brand-purple: #A995DE;
-  --color-brand-teal: #5E9478;
-  --color-brand-text: #252A27;
-  --color-brand-text-dim: #74695E;
-  --color-brand-line: #DED3C3;
-
-  /* ---- Neutral: slate / gray / neutral / stone -> warm clay -------- */
-  --color-slate-50: #FFF9EF;
-  --color-slate-100: #F5F0E6;
-  --color-slate-200: #EAE1D3;
-  --color-slate-300: #D9CDBB;
-  --color-slate-400: #A99D8D;
-  --color-slate-500: #81796E;
-  --color-slate-600: #665D53;
-  --color-slate-700: #51483E;
-  --color-slate-800: #3A3631;
-  --color-slate-900: #252A27;
-  --color-slate-950: #1B1F1D;
-  --color-gray-50: #FFF9EF;
-  --color-gray-100: #F5F0E6;
-  --color-gray-200: #EAE1D3;
-  --color-gray-300: #D9CDBB;
-  --color-gray-400: #A99D8D;
-  --color-gray-500: #81796E;
-  --color-gray-600: #665D53;
-  --color-gray-700: #51483E;
-  --color-gray-800: #3A3631;
-  --color-gray-900: #252A27;
-  --color-gray-950: #1B1F1D;
-
-  /* zinc was only used by the legacy DARK panels -> inverted scale so
-     those panels resolve to light clay automatically */
-  --color-zinc-50: #252A27;
-  --color-zinc-100: #3A3631;
-  --color-zinc-200: #4A423A;
-  --color-zinc-300: #5E554B;
-  --color-zinc-400: #74695E;
-  --color-zinc-500: #8E8476;
-  --color-zinc-600: #A99D8D;
-  --color-zinc-700: #DED3C3;
-  --color-zinc-800: #F1EADF;
-  --color-zinc-900: #FAF5EC;
-  --color-zinc-950: #FFFCF6;
-
-  /* ---- Primary accent: sky -> Clay Orange ------------------------- */
-  --color-sky-50: #FFF5EA;
-  --color-sky-100: #FEE8D1;
-  --color-sky-200: #FBD0A6;
-  --color-sky-300: #F8B577;
-  --color-sky-400: #F5A057;
-  --color-sky-500: #F28C35;
-  --color-sky-600: #C96B32;
-  --color-sky-700: #A9531C;
-  --color-sky-800: #86421B;
-  --color-sky-900: #6A361A;
-  --color-sky-950: #3B1C0B;
-
-  /* ---- Info: cyan / blue -> Sky Blue ------------------------------ */
-  --color-cyan-50: #F1F8FD;
-  --color-cyan-100: #E0F0FA;
-  --color-cyan-200: #C4E3F5;
-  --color-cyan-300: #A9D6EF;
-  --color-cyan-400: #91C9E8;
-  --color-cyan-500: #6FB4DC;
-  --color-cyan-600: #4C97C4;
-  --color-cyan-700: #3A7AA3;
-  --color-cyan-800: #305F7E;
-  --color-cyan-900: #284D66;
-  --color-cyan-950: #17303F;
-  --color-blue-50: #F1F8FD;
-  --color-blue-100: #E0F0FA;
-  --color-blue-200: #C4E3F5;
-  --color-blue-300: #A9D6EF;
-  --color-blue-400: #91C9E8;
-  --color-blue-500: #6FB4DC;
-  --color-blue-600: #4C97C4;
-  --color-blue-700: #3A7AA3;
-  --color-blue-800: #305F7E;
-  --color-blue-900: #284D66;
-  --color-blue-950: #17303F;
-
-  /* ---- Secondary: teal -> Sage (Lyrics Studio accent) ------------- */
-  --color-teal-50: #F2F8F4;
-  --color-teal-100: #E1EFE7;
-  --color-teal-200: #C6E1D2;
-  --color-teal-300: #A3CCB5;
-  --color-teal-400: #8BBDA2;
-  --color-teal-500: #79AD91;
-  --color-teal-600: #5E9478;
-  --color-teal-700: #4A7A61;
-  --color-teal-800: #3B614E;
-  --color-teal-900: #2F4F40;
-  --color-teal-950: #1A2E25;
-
-  /* ---- Success: emerald / green -> Mint-Sage ---------------------- */
-  --color-emerald-50: #F0F8F3;
-  --color-emerald-100: #DCF0E3;
-  --color-emerald-200: #BCE2CA;
-  --color-emerald-300: #95D0AC;
-  --color-emerald-400: #6FBC8E;
-  --color-emerald-500: #4FA673;
-  --color-emerald-600: #3D8A5D;
-  --color-emerald-700: #31704C;
-  --color-emerald-800: #295A3E;
-  --color-emerald-900: #224A34;
-  --color-emerald-950: #11291C;
-  --color-green-50: #F0F8F3;
-  --color-green-100: #DCF0E3;
-  --color-green-200: #BCE2CA;
-  --color-green-300: #95D0AC;
-  --color-green-400: #6FBC8E;
-  --color-green-500: #4FA673;
-  --color-green-600: #3D8A5D;
-  --color-green-700: #31704C;
-  --color-green-800: #295A3E;
-  --color-green-900: #224A34;
-  --color-green-950: #11291C;
-
-  /* ---- Media Studio accent: purple / violet / indigo -> Lavender -- */
-  --color-purple-50: #F7F4FD;
-  --color-purple-100: #EEE8FA;
-  --color-purple-200: #DDD3F5;
-  --color-purple-300: #C7B8EE;
-  --color-purple-400: #B8A6E6;
-  --color-purple-500: #A995DE;
-  --color-purple-600: #8A73CC;
-  --color-purple-700: #6F58B0;
-  --color-purple-800: #58468C;
-  --color-purple-900: #463A6E;
-  --color-purple-950: #2A2242;
-  --color-violet-50: #F7F4FD;
-  --color-violet-100: #EEE8FA;
-  --color-violet-200: #DDD3F5;
-  --color-violet-300: #C7B8EE;
-  --color-violet-400: #B8A6E6;
-  --color-violet-500: #A995DE;
-  --color-violet-600: #8A73CC;
-  --color-violet-700: #6F58B0;
-  --color-violet-800: #58468C;
-  --color-violet-900: #463A6E;
-  --color-violet-950: #2A2242;
-  --color-indigo-50: #F4F3FC;
-  --color-indigo-100: #E7E5F8;
-  --color-indigo-200: #D1CDF1;
-  --color-indigo-300: #B5AFE6;
-  --color-indigo-400: #9C94DA;
-  --color-indigo-500: #8279CC;
-  --color-indigo-600: #6A61B6;
-  --color-indigo-700: #554E96;
-  --color-indigo-800: #453F78;
-  --color-indigo-900: #393460;
-  --color-indigo-950: #221F3A;
-  --color-fuchsia-50: #FCF3F8;
-  --color-fuchsia-100: #F8E4EF;
-  --color-fuchsia-200: #F1C9DF;
-  --color-fuchsia-300: #E6A6C8;
-  --color-fuchsia-400: #D987B2;
-  --color-fuchsia-500: #C96C9C;
-  --color-fuchsia-600: #AD5482;
-  --color-fuchsia-700: #8C4369;
-  --color-fuchsia-800: #703756;
-  --color-fuchsia-900: #5B2F48;
-  --color-fuchsia-950: #361A2A;
-  --color-pink-50: #FCF3F8;
-  --color-pink-100: #F8E4EF;
-  --color-pink-200: #F1C9DF;
-  --color-pink-300: #E6A6C8;
-  --color-pink-400: #D987B2;
-  --color-pink-500: #C96C9C;
-  --color-pink-600: #AD5482;
-  --color-pink-700: #8C4369;
-  --color-pink-800: #703756;
-  --color-pink-900: #5B2F48;
-  --color-pink-950: #361A2A;
-
-  /* ---- Warning: amber / yellow -> Soft Amber; orange -> Terracotta - */
-  --color-amber-50: #FFF9EB;
-  --color-amber-100: #FEF0CC;
-  --color-amber-200: #FCE09B;
-  --color-amber-300: #F9CD72;
-  --color-amber-400: #F7BD55;
-  --color-amber-500: #EFA937;
-  --color-amber-600: #C9861E;
-  --color-amber-700: #9E6618;
-  --color-amber-800: #7E5118;
-  --color-amber-900: #674318;
-  --color-amber-950: #3B240A;
-  --color-yellow-50: #FFF9EB;
-  --color-yellow-100: #FEF0CC;
-  --color-yellow-200: #FCE09B;
-  --color-yellow-300: #F9CD72;
-  --color-yellow-400: #F7BD55;
-  --color-yellow-500: #EFA937;
-  --color-yellow-600: #C9861E;
-  --color-yellow-700: #9E6618;
-  --color-yellow-800: #7E5118;
-  --color-yellow-900: #674318;
-  --color-yellow-950: #3B240A;
-  --color-orange-50: #FDF3EC;
-  --color-orange-100: #FAE3D3;
-  --color-orange-200: #F4C5A6;
-  --color-orange-300: #EBA273;
-  --color-orange-400: #E0844E;
-  --color-orange-500: #D3743C;
-  --color-orange-600: #C96B32;
-  --color-orange-700: #9F5027;
-  --color-orange-800: #7F4123;
-  --color-orange-900: #67361F;
-  --color-orange-950: #381A0E;
-
-  /* ---- Error: rose / red -> Coral clay ----------------------------- */
-  --color-rose-50: #FFF3F1;
-  --color-rose-100: #FFE3DE;
-  --color-rose-200: #FCC7BE;
-  --color-rose-300: #F6A396;
-  --color-rose-400: #EC7F6E;
-  --color-rose-500: #E0614F;
-  --color-rose-600: #C64B3B;
-  --color-rose-700: #A33B2F;
-  --color-rose-800: #83312A;
-  --color-rose-900: #6B2B26;
-  --color-rose-950: #3B1411;
-  --color-red-50: #FFF3F1;
-  --color-red-100: #FFE3DE;
-  --color-red-200: #FCC7BE;
-  --color-red-300: #F6A396;
-  --color-red-400: #EC7F6E;
-  --color-red-500: #E0614F;
-  --color-red-600: #C64B3B;
-  --color-red-700: #A33B2F;
-  --color-red-800: #83312A;
-  --color-red-900: #6B2B26;
-  --color-red-950: #3B1411;
-
-  /* ---- Geometry: softer, sculpted radii ---------------------------- */
-  --radius-sm: 0.375rem;
-  --radius-md: 0.5rem;
-  --radius-lg: 0.75rem;
-  --radius-xl: 0.95rem;
-  --radius-2xl: 1.25rem;
-  --radius-3xl: 1.6rem;
-
-  /* ---- Clay shadows: warm ambient occlusion, never pure black ------ */
-  --shadow-2xs: 0 1px 1px rgba(81, 72, 62, 0.06);
-  --shadow-xs: 0 1px 2px rgba(81, 72, 62, 0.07), 0 2px 6px -2px rgba(81, 72, 62, 0.10);
-  --shadow-sm: 0 1px 2px rgba(81, 72, 62, 0.07), 0 4px 10px -3px rgba(81, 72, 62, 0.12);
-  --shadow: 0 1px 2px rgba(81, 72, 62, 0.07), 0 4px 10px -3px rgba(81, 72, 62, 0.12);
-  --shadow-md: 0 2px 4px rgba(81, 72, 62, 0.06), 0 8px 18px -6px rgba(81, 72, 62, 0.16);
-  --shadow-lg: 0 4px 8px rgba(81, 72, 62, 0.06), 0 14px 30px -10px rgba(81, 72, 62, 0.20);
-  --shadow-xl: 0 6px 12px rgba(81, 72, 62, 0.07), 0 22px 44px -14px rgba(81, 72, 62, 0.24);
-  --shadow-2xl: 0 10px 20px rgba(81, 72, 62, 0.08), 0 34px 70px -20px rgba(81, 72, 62, 0.32);
-  --shadow-inner: inset 0 2px 5px rgba(81, 72, 62, 0.12);
-  --shadow-clay-glow: 0 2px 4px rgba(201, 107, 50, 0.12), 0 8px 20px -6px rgba(242, 140, 53, 0.38);
-  --shadow-clay-glow-sage: 0 2px 4px rgba(94, 148, 120, 0.12), 0 8px 20px -6px rgba(94, 148, 120, 0.38);
-  --shadow-clay-glow-coral: 0 2px 4px rgba(198, 75, 59, 0.12), 0 8px 20px -6px rgba(224, 97, 79, 0.38);
-  --shadow-clay-deep: 0 12px 24px rgba(81, 72, 62, 0.10), 0 40px 80px -24px rgba(81, 72, 62, 0.38);
-
-  --animate-clay-pop: clay-pop 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
-  --animate-clay-squish: clay-squish 1.2s ease-in-out infinite;
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
 }
 
-/* =====================================================================
-   2. MATERIAL VARIABLES
-   ===================================================================== */
-:root {
-  --clay-hi: rgba(255, 255, 255, 0.85);      /* top specular rim */
-  --clay-lo: rgba(81, 72, 62, 0.07);         /* bottom bevel shade */
-  --clay-ao: rgba(81, 72, 62, 0.10);         /* ambient occlusion */
-  --clay-contact: rgba(81, 72, 62, 0.16);    /* contact shadow */
-  --clay-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --clay-ring: 0 0 0 3px rgba(242, 140, 53, 0.28);
-
-  --clay-raised:
-    inset 0 1.5px 0 var(--clay-hi),
-    inset 0 -2px 0 var(--clay-lo),
-    0 1px 2px rgba(81, 72, 62, 0.06),
-    0 6px 16px -6px var(--clay-contact);
-  --clay-raised-hover:
-    inset 0 1.5px 0 var(--clay-hi),
-    inset 0 -2px 0 var(--clay-lo),
-    0 2px 4px rgba(81, 72, 62, 0.06),
-    0 12px 26px -10px rgba(81, 72, 62, 0.24);
-  --clay-pressed:
-    inset 0 2px 4px rgba(81, 72, 62, 0.14),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.5),
-    0 1px 1px rgba(81, 72, 62, 0.05);
-  --clay-sunken:
-    inset 0 2px 4px rgba(81, 72, 62, 0.10),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.75);
-  --clay-card:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.9),
-    inset 0 -2px 0 rgba(81, 72, 62, 0.04),
-    0 1px 2px rgba(81, 72, 62, 0.05),
-    0 10px 24px -12px rgba(81, 72, 62, 0.18);
-  /* Saturated (filled) clay — white rim is translucent so hue stays rich */
-  --clay-filled:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.38),
-    inset 0 -3px 0 rgba(0, 0, 0, 0.10),
-    0 1px 2px rgba(81, 72, 62, 0.10),
-    0 6px 14px -5px rgba(81, 72, 62, 0.28);
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-/* =====================================================================
-   BASE
-   ===================================================================== */
-html {
-  background-color: var(--color-clay-canvas);
-}
+/* ==========================================================================
+   3D Curved Matte Metallic Silver Hardware Surfaces & Black Engraved Text
+   ========================================================================== */
 
-body {
-  background-color: var(--color-clay-canvas);
+/* Outer domed matte aluminum-silver studio field with soft micro-grain sheen */
+.metal-canvas-bg {
+  background-color: #c5ccd4;
   background-image:
-    radial-gradient(1200px 600px at 8% -10%, rgba(247, 189, 85, 0.10), transparent 60%),
-    radial-gradient(900px 520px at 100% 0%, rgba(185, 220, 200, 0.18), transparent 60%),
-    radial-gradient(1000px 700px at 50% 120%, rgba(169, 149, 222, 0.08), transparent 60%);
-  background-attachment: fixed;
-  color: var(--color-clay-ink);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+    radial-gradient(ellipse 90% 70% at 18% 8%, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0) 60%),
+    radial-gradient(ellipse 85% 75% at 86% 92%, rgba(71, 85, 105, 0.28) 0%, rgba(71, 85, 105, 0) 62%),
+    linear-gradient(145deg, #d7dde4 0%, #c6cdd6 46%, #b2bac5 100%);
 }
 
-::selection {
-  background: rgba(242, 140, 53, 0.22);
-  color: var(--color-clay-ink);
+/* Curved 3D matte silver chassis / primary panel */
+.metal-panel-3d {
+  background: linear-gradient(155deg, #eaeef2 0%, #d4dae2 48%, #bfc7d1 100%);
+  border: 1px solid rgba(114, 126, 142, 0.55);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.88),
+    inset 1px 0 2px rgba(255, 255, 255, 0.55),
+    inset 0 -3px 6px rgba(30, 41, 59, 0.16),
+    inset -2px 0 4px rgba(30, 41, 59, 0.08),
+    0 18px 38px -18px rgba(15, 23, 42, 0.34),
+    0 4px 12px -2px rgba(15, 23, 42, 0.14);
 }
 
-:focus-visible {
-  outline: none;
-  box-shadow: var(--clay-ring);
-  border-radius: 0.75rem;
-}
-
-/* App root used a hard-coded cool background -> warm ivory */
-.bg-\[\#F4F7FB\] {
-  background-color: transparent !important;
-}
-
-/* =====================================================================
-   3. COMPONENTS
-   ===================================================================== */
-
-/* ---------- Cards & panels (raised clay) ----------------------------- */
-.studio-card,
-.glass-card,
-.clay-card {
-  background: linear-gradient(180deg, #FFFDF8 0%, var(--color-clay-surface) 60%, #FBF6EE 100%);
-  border: 1px solid rgba(222, 211, 195, 0.85);
-  border-radius: var(--radius-2xl);
-  box-shadow: var(--clay-card);
-}
-
-.studio-card-hover,
-.clay-card-hover {
-  transition: transform 0.25s var(--clay-ease), box-shadow 0.25s var(--clay-ease), border-color 0.25s;
-}
-.studio-card-hover:hover,
-.clay-card-hover:hover,
-.glass-card:hover {
-  transform: translateY(-2px);
-  border-color: #D9CDBB;
-  box-shadow: var(--clay-raised-hover);
-}
-
-.glass-panel {
-  background: rgba(255, 252, 246, 0.94);
-  backdrop-filter: blur(10px) saturate(140%);
-  -webkit-backdrop-filter: blur(10px) saturate(140%);
-  border: 1px solid rgba(222, 211, 195, 0.9);
-  box-shadow: var(--clay-card);
-}
-.glass-panel-cyan {
-  background: linear-gradient(160deg, #FFFCF6 0%, #FFF3E6 100%);
-  border: 1px solid #FBD0A6;
-  box-shadow: var(--clay-card);
-}
-.glass-panel-violet {
-  background: linear-gradient(160deg, #FFFCF6 0%, #F4F0FC 100%);
-  border: 1px solid #DDD3F5;
-  box-shadow: var(--clay-card);
-}
-.glass-panel-teal {
-  background: linear-gradient(160deg, #FFFCF6 0%, #EEF6F1 100%);
-  border: 1px solid #C6E1D2;
-  box-shadow: var(--clay-card);
-}
-
-/* Generic white surfaces with generous rounding = cards: give them the
-   sculpted face + ambient occlusion. Small chips are left flat. */
-:is(.bg-white, .bg-clay-surface, .bg-clay-cream, .bg-zinc-950, .bg-zinc-900):is(.rounded-2xl, .rounded-3xl):not(button):not(input):not(textarea):not(select) {
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0) 38%);
-  box-shadow: var(--clay-card);
-}
-:is(.bg-white, .bg-clay-surface, .bg-clay-cream):is(.rounded-xl):is(.border):not(button):not(input):not(textarea):not(select) {
+/* Curved 3D top header bar */
+.metal-topbar-3d {
+  background: linear-gradient(180deg, #e7ecef 0%, #cfd6df 65%, #c2cad4 100%);
+  border-bottom: 1px solid rgba(100, 112, 128, 0.55);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 1px 2px rgba(81, 72, 62, 0.05),
-    0 4px 12px -6px rgba(81, 72, 62, 0.14);
+    inset 0 -2px 4px rgba(15, 23, 42, 0.12),
+    0 6px 20px -10px rgba(15, 23, 42, 0.25);
 }
 
-/* Nested wells: light-neutral blocks inside cards read as pressed-in */
-:is(.bg-slate-50, .bg-clay-well, .bg-clay-panel, .bg-zinc-800):is(.rounded-xl, .rounded-2xl, .rounded-lg):not(button) {
-  box-shadow: var(--clay-sunken);
-}
-
-/* ---------- Buttons (sculpted clay) -------------------------------- */
-button,
-[role="button"] {
-  -webkit-tap-highlight-color: transparent;
-}
-
-.clay-raised {
-  box-shadow: var(--clay-raised);
-}
-.clay-pressed {
-  box-shadow: var(--clay-pressed);
-}
-.clay-sunken {
-  box-shadow: var(--clay-sunken);
-}
-
-/* Primary 3D Clay CTA Button — High-Contrast Terracotta Orange */
-.clay-btn {
-  background-color: #E07A2A !important;
-  background-image: linear-gradient(180deg, #F59D4D 0%, #E8822E 52%, #C4611E 100%) !important;
-  color: #FFFFFF !important;
-  border: 1px solid rgba(169, 78, 20, 0.55) !important;
+/* Concave / machined-in matte silver well */
+.metal-well-3d {
+  background: linear-gradient(165deg, #b3bbc6 0%, #c4ccd5 52%, #cfd6de 100%);
+  border: 1px solid rgba(90, 102, 118, 0.48);
   box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.45),
-    inset 0 -3px 0 rgba(0, 0, 0, 0.16),
-    0 2px 4px rgba(81, 72, 62, 0.18),
-    0 8px 18px -5px rgba(201, 107, 50, 0.45) !important;
-  text-shadow: 0 1px 2px rgba(81, 35, 10, 0.35);
-  transition:
-    transform 0.18s var(--clay-ease),
-    box-shadow 0.18s var(--clay-ease),
-    filter 0.18s;
-}
-.clay-btn:hover:not(:disabled) {
-  filter: brightness(1.05);
-  transform: translateY(-1px);
-}
-.clay-btn:active:not(:disabled) {
-  transform: translateY(1px) scale(0.985);
-  box-shadow: var(--clay-pressed) !important;
-}
-.clay-btn,
-.clay-btn * {
-  color: #FFFFFF !important;
+    inset 0 2px 6px rgba(15, 23, 42, 0.22),
+    inset 0 1px 2px rgba(15, 23, 42, 0.14),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.72),
+    0 1px 0 rgba(255, 255, 255, 0.65);
 }
 
-/* Sage Green 3D Clay Button — Prominent File / Lyrics Action */
-.clay-btn-sage {
-  background-color: #4D8568 !important;
-  background-image: linear-gradient(180deg, #74AE90 0%, #568F72 52%, #3D6E55 100%) !important;
-  color: #FFFFFF !important;
-  border: 1px solid rgba(46, 90, 68, 0.55) !important;
+/* Convex 3D tactile silver keycap button */
+.metal-btn-3d {
+  background: linear-gradient(180deg, #eff2f5 0%, #d4dbe3 58%, #c3cbd5 100%);
+  border: 1px solid rgba(100, 112, 128, 0.58);
+  color: #11161e;
   box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.42),
-    inset 0 -3px 0 rgba(0, 0, 0, 0.16),
-    0 2px 4px rgba(46, 90, 68, 0.18),
-    0 8px 18px -5px rgba(77, 133, 104, 0.42) !important;
-  text-shadow: 0 1px 2px rgba(25, 55, 40, 0.35);
-  transition:
-    transform 0.18s var(--clay-ease),
-    box-shadow 0.18s var(--clay-ease),
-    filter 0.18s;
+    inset 0 1px 1px rgba(255, 255, 255, 0.92),
+    inset 0 -2px 2px rgba(15, 23, 42, 0.12),
+    0 2px 4px rgba(15, 23, 42, 0.14);
 }
-.clay-btn-sage:hover:not(:disabled) {
-  filter: brightness(1.06);
-  transform: translateY(-1px);
+.metal-btn-3d:hover:not(:disabled) {
+  background: linear-gradient(180deg, #f5f7f9 0%, #dce2e9 60%, #cbd3dc 100%);
+  border-color: rgba(51, 65, 85, 0.75);
 }
-.clay-btn-sage:active:not(:disabled) {
-  transform: translateY(1px) scale(0.985);
-  box-shadow: var(--clay-pressed) !important;
-}
-.clay-btn-sage,
-.clay-btn-sage * {
-  color: #FFFFFF !important;
+.metal-btn-3d:active:not(:disabled) {
+  background: linear-gradient(180deg, #bec6d0 0%, #cfd6de 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(15, 23, 42, 0.24),
+    0 1px 0 rgba(255, 255, 255, 0.7);
 }
 
-/* Secondary Sculpted Cream Clay Button — High-Contrast Dark Charcoal Ink */
-.clay-btn-secondary {
-  background-color: #FFF9EF !important;
-  background-image: linear-gradient(180deg, #FFFFFF 0%, #FFF9EF 55%, #EFE6D5 100%) !important;
-  color: #252A27 !important;
-  border: 1px solid #D5C7B2 !important;
-  box-shadow: var(--clay-raised) !important;
-  transition:
-    transform 0.18s var(--clay-ease),
-    box-shadow 0.18s var(--clay-ease),
-    border-color 0.18s,
-    background-color 0.18s;
+/* Selected / active carved dark-anodized titanium button */
+.metal-btn-active {
+  background: linear-gradient(180deg, #2b3340 0%, #161b23 65%, #0f1319 100%);
+  border: 1px solid #0b0e14;
+  color: #f8fafc;
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.22),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.6),
+    0 3px 8px -2px rgba(15, 23, 42, 0.36);
 }
-.clay-btn-secondary:hover:not(:disabled) {
-  border-color: #C2B199 !important;
-  transform: translateY(-1px);
-  box-shadow: var(--clay-raised-hover) !important;
-}
-.clay-btn-secondary:active:not(:disabled) {
-  transform: translateY(1px) scale(0.985);
-  box-shadow: var(--clay-pressed) !important;
+.metal-btn-active:hover:not(:disabled) {
+  background: linear-gradient(180deg, #343e4e 0%, #1c222c 65%, #12171f 100%);
 }
 
-/* Filled / tinted buttons get bevel + contact shadow */
-button:is([class*="bg-"]):not([class*="bg-transparent"]):not([class*="bg-none"]):not(.clay-flat) {
-  transition:
-    transform 0.18s var(--clay-ease),
-    box-shadow 0.18s var(--clay-ease),
-    background-color 0.18s,
-    border-color 0.18s,
-    color 0.18s,
-    filter 0.18s;
-  box-shadow: var(--clay-raised);
+/* Recessed selected silver-slate chip (for secondary toggles) */
+.metal-chip-selected {
+  background: linear-gradient(180deg, #9faab7 0%, #b5bfc9 100%);
+  border: 1px solid #1e293b;
+  color: #090d14;
+  box-shadow:
+    inset 0 2px 4px rgba(15, 23, 42, 0.28),
+    0 1px 0 rgba(255, 255, 255, 0.72);
 }
 
-/* Saturated fills: richer bevel */
-button:is(
-  [class*="bg-sky-5"], [class*="bg-sky-6"], [class*="bg-sky-7"],
-  [class*="bg-purple-5"], [class*="bg-purple-6"], [class*="bg-purple-7"],
-  [class*="bg-teal-5"], [class*="bg-teal-6"], [class*="bg-teal-7"],
-  [class*="bg-emerald-5"], [class*="bg-emerald-6"],
-  [class*="bg-rose-5"], [class*="bg-rose-6"], [class*="bg-red-5"], [class*="bg-red-6"],
-  [class*="bg-amber-4"], [class*="bg-amber-5"], [class*="bg-amber-6"],
-  [class*="bg-cyan-5"], [class*="bg-cyan-6"], [class*="bg-indigo-5"], [class*="bg-indigo-6"],
-  [class*="bg-clay-orange"], [class*="bg-clay-terracotta"], [class*="bg-clay-amber"], [class*="bg-clay-sage"],
-  [class*="bg-gradient"], [class*="bg-linear"], [class*="bg-slate-8"], [class*="bg-slate-9"]
-):not(.clay-flat) {
-  box-shadow: var(--clay-filled);
+/* Engraved black typography milled into matte silver */
+.text-engraved {
+  color: #0d1117;
+  text-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.78),
+    0 -0.5px 0 rgba(0, 0, 0, 0.18);
 }
 
-button:is([class*="bg-"]):not([class*="bg-transparent"]):not(:disabled):not(.clay-flat):hover {
-  transform: translateY(-1px);
-}
-button:is([class*="bg-"]):not([class*="bg-transparent"]):not(:disabled):not(.clay-flat):active {
-  transform: translateY(1px) scale(0.985);
-  box-shadow: var(--clay-pressed) !important;
-  transition-duration: 0.06s;
-}
-button:disabled {
-  filter: saturate(0.6);
-  box-shadow: none !important;
+.text-engraved-sub {
+  color: #2b3441;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.62);
 }
 
-/* ---------- Inputs (recessed clay) --------------------------------- */
-input:is([type="text"], [type="number"], [type="search"], [type="password"], [type="email"], [type="url"], [type="tel"], [type="time"], [type="date"], :not([type])),
-textarea,
-select {
-  border-radius: var(--radius-xl);
-  transition: box-shadow 0.2s var(--clay-ease), border-color 0.2s, background-color 0.2s;
-}
-input:is([type="text"], [type="number"], [type="search"], [type="password"], [type="email"], [type="url"], [type="tel"], [type="time"], [type="date"], :not([type])):not([class*="bg-transparent"]),
-textarea:not([class*="bg-transparent"]),
-select:not([class*="bg-transparent"]) {
-  box-shadow: var(--clay-sunken);
-}
-input:is([type="text"], [type="number"], [type="search"], [type="password"], [type="email"], [type="url"], [type="tel"], :not([type])):not([class*="bg-transparent"]):focus,
-textarea:not([class*="bg-transparent"]):focus,
-select:not([class*="bg-transparent"]):focus {
-  outline: none;
-  border-color: #F5A057 !important;
-  box-shadow: var(--clay-sunken), var(--clay-ring);
-}
-input::placeholder,
-textarea::placeholder {
-  color: #A39887;
-  opacity: 1;
+/* Engraved horizontal groove divider */
+.metal-divider {
+  border: 0;
+  height: 2px;
+  background: linear-gradient(
+    180deg,
+    rgba(30, 41, 59, 0.22) 0%,
+    rgba(255, 255, 255, 0.72) 100%
+  );
 }
 
-/* Checkboxes / radios pick up the clay accent */
-input[type="checkbox"],
-input[type="radio"] {
-  accent-color: var(--color-clay-orange);
+/* Subtle metallic scrollbar for code viewer and control panels */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(148, 163, 184, 0.14);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(51, 65, 85, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(30, 41, 59, 0.55);
 }
 
-/* ---------- Sliders: sculpted track + clay knob --------------------- */
-input[type="range"] {
+/* Official Sign in with Google (GSI) Material Button */
+.gsi-material-button {
+  -moz-user-select: none;
+  -webkit-user-select: none;
+  -ms-user-select: none;
   -webkit-appearance: none;
-  appearance: none;
-  background: transparent;
+  background-color: #ffffff;
+  background-image: none;
+  border: 1px solid #747775;
+  border-radius: 20px;
+  box-sizing: border-box;
+  color: #1f1f1f;
   cursor: pointer;
-  accent-color: var(--color-clay-orange);
-}
-input[type="range"]::-webkit-slider-runnable-track {
-  height: 8px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #E3D9CA 0%, #EFE7DB 100%);
-  box-shadow: inset 0 1.5px 3px rgba(81, 72, 62, 0.20), inset 0 -1px 0 rgba(255, 255, 255, 0.7);
-}
-input[type="range"]::-moz-range-track {
-  height: 8px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #E3D9CA 0%, #EFE7DB 100%);
-  box-shadow: inset 0 1.5px 3px rgba(81, 72, 62, 0.20), inset 0 -1px 0 rgba(255, 255, 255, 0.7);
-}
-input[type="range"]::-moz-range-progress {
-  height: 8px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #F5A057, #E07E2C);
-}
-input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 18px;
-  height: 18px;
-  margin-top: -5px;
-  border-radius: 50%;
-  border: none;
-  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #FFF6EA 30%, #F7B677 70%, #E2802F 100%);
-  box-shadow:
-    inset 0 -2px 2px rgba(169, 83, 28, 0.35),
-    inset 0 1px 1px rgba(255, 255, 255, 0.9),
-    0 2px 4px rgba(81, 72, 62, 0.25),
-    0 4px 10px -2px rgba(201, 107, 50, 0.35);
-  transition: transform 0.15s var(--clay-ease);
-}
-input[type="range"]::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: none;
-  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #FFF6EA 30%, #F7B677 70%, #E2802F 100%);
-  box-shadow:
-    inset 0 -2px 2px rgba(169, 83, 28, 0.35),
-    0 2px 4px rgba(81, 72, 62, 0.25),
-    0 4px 10px -2px rgba(201, 107, 50, 0.35);
-}
-input[type="range"]:hover::-webkit-slider-thumb { transform: scale(1.08); }
-input[type="range"]:active::-webkit-slider-thumb { transform: scale(0.95); }
-input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--clay-ring), 0 2px 4px rgba(81, 72, 62, 0.25); }
-/* Module-tinted knobs */
-input[type="range"]:is([class*="accent-purple"], [class*="accent-violet"])::-webkit-slider-thumb {
-  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #F6F2FD 30%, #C3B3EC 70%, #8A73CC 100%);
-}
-input[type="range"]:is([class*="accent-teal"], [class*="accent-emerald"])::-webkit-slider-thumb {
-  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #F1F8F4 30%, #A3CCB5 70%, #5E9478 100%);
-}
-
-/* ---------- Toggle switches (role=switch or .clay-toggle) ----------- */
-[role="switch"],
-.clay-toggle {
-  border-radius: 999px;
-  box-shadow: var(--clay-sunken);
-  transition: background-color 0.25s var(--clay-ease);
-}
-[role="switch"] > span,
-.clay-toggle > span {
-  box-shadow: 0 1px 2px rgba(81, 72, 62, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  transition: transform 0.25s var(--clay-ease);
-}
-
-/* ---------- Segmented tabs: recessed tray, raised active tab --------- */
-nav:is(.bg-slate-100, [class*="bg-slate-100/"]),
-.clay-tray,
-:is(.bg-slate-100, [class*="bg-slate-100/"]):is(.p-1, .p-0\.5, .p-1\.5):is(.rounded-xl, .rounded-2xl, .rounded-full, .rounded-lg) {
-  background-color: var(--color-clay-well) !important;
-  box-shadow: var(--clay-sunken);
-  border-color: rgba(222, 211, 195, 0.7) !important;
-}
-
-/* ---------- Modals & overlays -------------------------------------- */
-.fixed.inset-0:is([class*="bg-black"], [class*="bg-slate-9"], [class*="bg-clay-shadow"], [class*="bg-clay-ink"]) {
-  background-color: rgba(58, 54, 49, 0.38) !important;
-  backdrop-filter: blur(6px) saturate(120%);
-  -webkit-backdrop-filter: blur(6px) saturate(120%);
-}
-.fixed.inset-0 > :is(div, form, section):is(.rounded-2xl, .rounded-3xl, [class*="rounded-["]) {
-  box-shadow: var(--shadow-clay-deep), inset 0 1.5px 0 rgba(255, 255, 255, 0.9);
-  animation: clay-pop 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.15) both;
-}
-
-/* Dropdowns / popovers */
-.absolute:is(.rounded-xl, .rounded-2xl):is(.shadow-lg, .shadow-xl, .shadow-2xl) {
-  animation: clay-drop 0.2s var(--clay-ease) both;
-}
-
-/* ---------- Dark "hardware screens" (video preview, meters) ---------- */
-.bg-clay-screen,
-.bg-black {
-  background-color: var(--color-clay-screen);
-  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(0, 0, 0, 0.2);
-}
-
-/* ---------- Text gradients ------------------------------------------ */
-.cyan-gradient-text {
-  background: linear-gradient(135deg, #A9531C 0%, #C96B32 45%, #F28C35 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-.violet-gradient-text {
-  background: linear-gradient(135deg, #58468C 0%, #8A73CC 55%, #A995DE 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-.teal-gradient-text {
-  background: linear-gradient(135deg, #3B614E 0%, #5E9478 55%, #79AD91 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
-/* Authentication, registration and password recovery share the platform skin. */
-.zpa-auth {
-  color: var(--color-clay-ink) !important;
-  background-color: var(--color-clay-canvas) !important;
-  background-image:
-    radial-gradient(900px 500px at 12% 0%, rgba(247, 189, 85, 0.16), transparent 62%),
-    radial-gradient(800px 520px at 100% 100%, rgba(185, 220, 200, 0.2), transparent 65%) !important;
-}
-.zpa-auth :is([class*="bg-[#09090B]"], [class*="bg-[#141417]"]) {
-  background-color: var(--color-clay-surface) !important;
-  background-image: linear-gradient(180deg, #FFFDF8, #FAF5EC) !important;
-  border-color: var(--color-clay-line) !important;
-  box-shadow: var(--clay-card) !important;
-}
-.zpa-auth :is(input, textarea, select) {
-  background-color: var(--color-clay-well) !important;
-  color: var(--color-clay-ink) !important;
-  border-color: var(--color-clay-line) !important;
-}
-.zpa-auth :is([class*="text-white"], [class*="text-[#A1A1AA]"], [class*="text-[#71717A]"], [class*="text-[#52525B]"]) {
-  color: var(--color-clay-ink-soft) !important;
-}
-.zpa-auth :is([class*="text-[#F5D77F]"], [class*="text-[#D4AF37]"]) {
-  color: var(--color-clay-terracotta-ink) !important;
-}
-.zpa-auth :is([class*="bg-[#D4AF37]"], [class*="from-[#D4AF37]"], [class*="via-[#F5D77F]"]) {
-  background-color: var(--color-clay-orange) !important;
-  background-image: linear-gradient(135deg, #F7BD55 0%, #F28C35 55%, #C96B32 100%) !important;
-  color: #fff !important;
-  border-color: rgba(201, 107, 50, 0.35) !important;
-}
-.zpa-auth :is([class*="border-[#D4AF37]"], [class*="border-[#27272A]"]) {
-  border-color: var(--color-clay-line) !important;
-}
-
-/* ---------- 3D icon system ------------------------------------------ */
-.clay-icon {
+  font-family: 'Plus Jakarta Sans', 'Noto Sans Thai', Roboto, Arial, sans-serif;
+  font-size: 14px;
+  height: 40px;
+  letter-spacing: 0.25px;
+  outline: none;
+  overflow: hidden;
+  padding: 0 16px;
+  position: relative;
+  text-align: center;
+  transition: background-color 0.218s, border-color 0.218s, box-shadow 0.218s;
+  vertical-align: middle;
+  white-space: nowrap;
+  width: auto;
+  max-width: 400px;
+  min-width: min-content;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
-  line-height: 0;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
 }
-.clay-icon > img {
-  width: 100%;
+.gsi-material-button .gsi-material-button-icon {
+  height: 20px;
+  margin-right: 12px;
+  min-width: 20px;
+  width: 20px;
+}
+.gsi-material-button .gsi-material-button-content-wrapper {
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  flex-wrap: nowrap;
   height: 100%;
-  object-fit: contain;
-  filter: drop-shadow(0 2px 2px rgba(81, 72, 62, 0.18)) drop-shadow(0 6px 8px rgba(81, 72, 62, 0.12));
-  user-select: none;
-  -webkit-user-drag: none;
+  justify-content: space-between;
+  position: relative;
+  width: 100%;
 }
-/* Fallback chip: a sculpted clay pebble holding the vector glyph, so a
-   missing PNG still looks intentional and never breaks layout */
-.clay-icon-fallback {
-  border-radius: 32%;
-  background: radial-gradient(circle at 32% 25%, var(--ci-hi) 0%, var(--ci-base) 55%, var(--ci-lo) 100%);
-  color: var(--ci-ink);
-  box-shadow:
-    inset 0 1.5px 1px rgba(255, 255, 255, 0.75),
-    inset 0 -2px 2px rgba(0, 0, 0, 0.10),
-    0 2px 3px rgba(81, 72, 62, 0.16),
-    0 5px 10px -4px rgba(81, 72, 62, 0.22);
+.gsi-material-button .gsi-material-button-contents {
+  flex-grow: 1;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
 }
-.clay-icon-fallback > svg {
-  width: 54%;
-  height: 54%;
-  stroke-width: 2.25;
-  filter: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.5));
+.gsi-material-button .gsi-material-button-state {
+  transition: opacity 0.218s;
+  bottom: 0;
+  left: 0;
+  opacity: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
 }
-.clay-tone-orange   { --ci-hi: #FFE6CC; --ci-base: #F7A65C; --ci-lo: #D9752A; --ci-ink: #FFFFFF; }
-.clay-tone-amber    { --ci-hi: #FFF3D4; --ci-base: #F8C867; --ci-lo: #E2A23A; --ci-ink: #6B4419; }
-.clay-tone-terracotta { --ci-hi: #F6CDB0; --ci-base: #D9824D; --ci-lo: #B05A27; --ci-ink: #FFFFFF; }
-.clay-tone-sage     { --ci-hi: #E1F0E7; --ci-base: #92BFA6; --ci-lo: #5E9478; --ci-ink: #FFFFFF; }
-.clay-tone-mint     { --ci-hi: #F2FAF5; --ci-base: #C6E4D3; --ci-lo: #92C3A8; --ci-ink: #2F4F40; }
-.clay-tone-lavender { --ci-hi: #F1ECFC; --ci-base: #BBA9E8; --ci-lo: #8A73CC; --ci-ink: #FFFFFF; }
-.clay-tone-sky      { --ci-hi: #EAF5FC; --ci-base: #A6D4EE; --ci-lo: #6FB4DC; --ci-ink: #FFFFFF; }
-.clay-tone-coral    { --ci-hi: #FFE1DB; --ci-base: #EE8B7C; --ci-lo: #C64B3B; --ci-ink: #FFFFFF; }
-.clay-tone-cream    { --ci-hi: #FFFFFF; --ci-base: #F3ECE1; --ci-lo: #DED3C3; --ci-ink: #51483E; }
-
-/* ---------- Loading: clay squish ------------------------------------ */
-.clay-loader {
-  display: inline-flex;
-  gap: 5px;
+.gsi-material-button:disabled {
+  cursor: default;
+  background-color: #ffffff61;
+  border-color: #1f1f1f1f;
 }
-.clay-loader > span {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, #FFE6CC, #F28C35 70%, #C96B32);
-  box-shadow: 0 2px 3px rgba(81, 72, 62, 0.25);
-  animation: clay-squish 1.1s ease-in-out infinite;
+.gsi-material-button:not(:disabled):hover {
+  box-shadow: 0 2px 6px 0 rgba(60, 64, 67, 0.3), 0 1px 3px 0 rgba(60, 64, 67, 0.15);
 }
-.clay-loader > span:nth-child(2) { animation-delay: 0.15s; }
-.clay-loader > span:nth-child(3) { animation-delay: 0.3s; }
-
-/* ---------- Scrollbar ----------------------------------------------- */
-::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
+.gsi-material-button:not(:disabled):hover .gsi-material-button-state {
+  background-color: #303030;
+  opacity: 0.08;
 }
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: #DCD1C1;
-  border-radius: 999px;
-  border: 2px solid var(--color-clay-canvas);
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #F5A057;
-}
-
-/* =====================================================================
-   4. MOTION
-   ===================================================================== */
-@keyframes clay-pop {
-  0% { opacity: 0; transform: translateY(8px) scale(0.96); }
-  100% { opacity: 1; transform: translateY(0) scale(1); }
-}
-@keyframes clay-drop {
-  0% { opacity: 0; transform: translateY(-4px) scale(0.98); }
-  100% { opacity: 1; transform: translateY(0) scale(1); }
-}
-@keyframes clay-squish {
-  0%, 100% { transform: translateY(0) scale(1, 1); }
-  30% { transform: translateY(-5px) scale(0.92, 1.08); }
-  60% { transform: translateY(0) scale(1.12, 0.86); }
-}
-@keyframes pulseGlow {
-  0%, 100% { opacity: 0.75; transform: scale(1); }
-  50% { opacity: 1; transform: scale(1.03); }
-}
-.animate-pulse-glow {
-  animation: pulseGlow 4s ease-in-out infinite;
-}
-
-/* DSP work surfaces use the same clay material; only canvases and meters
-   that behave like instrument displays stay dark. */
-:is([class*="bg-[#141417]"], [class*="bg-[#09090B]"], [class*="bg-[#18181B]"]):is(.rounded-xl, .rounded-2xl, .rounded-lg) {
-  background-color: var(--color-clay-surface) !important;
-  background-image: linear-gradient(180deg, #FFFDF8, #FAF5EC) !important;
-  border-color: var(--color-clay-line) !important;
-  box-shadow: var(--clay-card) !important;
-}
-:is([class*="bg-[#09090B]"]):is(.rounded-lg, .rounded-xl) {
-  background-color: var(--color-clay-well) !important;
-  background-image: linear-gradient(180deg, #F1EADF, #F7F2E9) !important;
-  box-shadow: var(--clay-sunken) !important;
-}
-:is([class*="bg-[#141417]"], [class*="bg-[#09090B]"], [class*="bg-[#18181B]"]) :is([class*="text-[#D4D4D8]"], [class*="text-[#A1A1AA]"], [class*="text-white"]):not(button):not(svg) {
-  color: var(--color-clay-ink-soft) !important;
-}
-/* Ensure dark preview screens (.bg-[#252A27], .bg-[#1F2421], .bg-clay-screen, .bg-black) preserve crisp light text */
-:is([class*="bg-[#252A27]"], [class*="bg-[#1F2421]"], .bg-clay-screen, .bg-black) .text-white {
-  color: #FFFFFF !important;
-}
-:is([class*="text-[#F5D77F]"], [class*="text-[#D4AF37]"]) {
-  color: var(--color-clay-terracotta-ink) !important;
-}
-:is([class*="border-[#D4AF37]"]) {
-  border-color: rgba(201, 107, 50, 0.35) !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-  button:hover,
-  button:active,
-  .studio-card-hover:hover,
-  .clay-card-hover:hover,
-  .glass-card:hover {
-    transform: none !important;
-  }
+.gsi-material-button:not(:disabled):active .gsi-material-button-state,
+.gsi-material-button:not(:disabled):focus-visible .gsi-material-button-state {
+  background-color: #303030;
+  opacity: 0.12;
 }

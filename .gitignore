@@ -2,13 +2,10 @@ node_modules/
 build/
 dist/
 coverage/
-downloads/
-.mimosa/
-.netlify/
 .DS_Store
 *.log
-*.tsbuildinfo
 .env*
 !.env.example
-server.cjs
-server.cjs.map
+.playwright-cli/
+*.tsbuildinfo
+.aistudio/

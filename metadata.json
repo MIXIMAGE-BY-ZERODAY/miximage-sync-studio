@@ -1,6 +1,6 @@
 {
-  "name": " AI Audio Mastering PRO",
-  "description": "An interactive, client-side web application for local AI-powered audio analysis, mastering presets auto-matching, and high-fidelity DSP rendering using the Web Audio API.",
+  "name": "miximage-studio PRO",
+  "description": "Imported from GitHub: miximage-art-audio/miximage-studio",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
