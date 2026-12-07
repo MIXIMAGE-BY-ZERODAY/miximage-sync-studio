@@ -345,6 +345,7 @@ export async function exportVideoWithWebCodecs(
     const totalFrames = Math.max(1, Math.round(durationSec * fps));
     const frameDurationUs = Math.round((1 / fps) * 1_000_000);
     const keyframeInterval = Math.max(1, fps * 2);
+    let lastProgressUpdateMs = 0;
 
     for (let f = 0; f < totalFrames; f++) {
       if (signal?.aborted) throw new Error('RENDER_ABORTED');
@@ -368,7 +369,13 @@ export async function exportVideoWithWebCodecs(
         await sleepMs(4);
       }
 
-      if (f % 4 === 0 || f === totalFrames - 1) {
+      const now = performance.now();
+      if (
+        f === 0 ||
+        f === totalFrames - 1 ||
+        now - lastProgressUpdateMs >= 500
+      ) {
+        lastProgressUpdateMs = now;
         const pct = Math.min(97, Math.floor(((f + 1) / totalFrames) * 96));
         onProgress(pct, f + 1, totalFrames);
         await sleepMs(0);
