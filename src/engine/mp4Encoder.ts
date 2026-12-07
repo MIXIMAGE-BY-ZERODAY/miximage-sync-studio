@@ -352,7 +352,8 @@ export async function exportVideoWithWebCodecs(
       if (encoderFailure) throw encoderFailure;
 
       const sec = f / fps;
-      await drawFrameAt(sec);
+      const frameDraw = drawFrameAt(sec);
+      if (frameDraw) await frameDraw;
 
       const timestampUs = Math.round((f / fps) * 1_000_000);
       const videoFrame = new VideoFrame(renderCanvas, {

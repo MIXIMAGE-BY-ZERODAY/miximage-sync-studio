@@ -1244,6 +1244,7 @@ function StudioWorkspace() {
         renderDuration={effectiveDuration}
         songDuration={songDuration}
         showWaveform={showWaveform}
+        fps={fps}
         audioSamples={audioSamples}
         audioBuffer={audioBufferForRender}
         audioSampleRate={audioSampleRate}

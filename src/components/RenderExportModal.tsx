@@ -59,6 +59,7 @@ export interface RenderExportModalProps {
   audioSampleRate: number;
   cachedDsp: DspAnalysisResult | null;
   ratio: AspectRatioKey;
+  fps: FpsOption;
   fitMode: FitMode;
   style: WaveformStyle;
   theme: ColorThemeKey;
@@ -99,6 +100,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   renderDuration,
   songDuration,
   showWaveform = true,
+  fps,
   audioSamples,
   audioBuffer,
   audioSampleRate,
@@ -116,8 +118,8 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   onDriveSignIn,
   onDriveRequireReauth,
 }) => {
-  const [resolutionScale, setResolutionScale] = useState<'1080p' | '720p'>('720p');
-  const [renderFps, setRenderFps] = useState<FpsOption>(30);
+  const [resolutionScale, setResolutionScale] = useState<'1080p' | '720p'>('1080p');
+  const [renderFps, setRenderFps] = useState<FpsOption>(fps);
   const [status, setStatus] = useState<RenderStatus>('idle');
   const [progressPct, setProgressPct] = useState(0);
   const [statusText, setStatusText] = useState('');
@@ -162,8 +164,10 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   useEffect(() => {
     if (isOpen) {
       setSelectedDuration(trimInfo.effectiveDuration);
+      setResolutionScale('1080p');
+      setRenderFps(fps);
     }
-  }, [isOpen, trimInfo.effectiveDuration]);
+  }, [isOpen, trimInfo.effectiveDuration, fps]);
 
   if (!isOpen) return null;
 
@@ -512,8 +516,33 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
       if (!renderCtx) throw new Error('สร้าง Canvas สำหรับเรนเดอร์ไม่สำเร็จ');
 
       const specCol = new Float32Array(64);
-      const drawFrameAt = async (sec: number) => {
-        if (mediaType === 'video') {
+      const renderFrameAt = (sec: number) => {
+        const songPos = clampedStartTime + sec;
+        const audioSec =
+          songPos <= dsp.durationSec ? songPos : songPos % (dsp.durationSec || 16);
+        const { bassVal, onsetFlux, exactFrame } = sampleDspAtTime(dsp, audioSec, specCol);
+        renderStudioFrame(
+          renderCtx,
+          surface,
+          specCol,
+          bassVal,
+          style,
+          theme,
+          bassIntensity,
+          exactFrame,
+          waveformLayout,
+          onsetFlux,
+          colorMix,
+          showWaveform
+        );
+      };
+      const drawFrameAt = (sec: number): void | Promise<void> => {
+        if (mediaType !== 'video') {
+          renderFrameAt(sec);
+          return;
+        }
+
+        return (async () => {
           const { videoTime } = mapTimelineToVideoTime(
             sec,
             activeVideoDur,
@@ -533,26 +562,8 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
               fitMode
             );
           }
-        }
-
-        const songPos = clampedStartTime + sec;
-        const audioSec =
-          songPos <= dsp.durationSec ? songPos : songPos % (dsp.durationSec || 16);
-        const { bassVal, onsetFlux, exactFrame } = sampleDspAtTime(dsp, audioSec, specCol);
-        renderStudioFrame(
-          renderCtx,
-          surface,
-          specCol,
-          bassVal,
-          style,
-          theme,
-          bassIntensity,
-          exactFrame,
-          waveformLayout,
-          onsetFlux,
-          colorMix,
-          showWaveform
-        );
+          renderFrameAt(sec);
+        })();
       };
 
       const videoBitrate = resolutionScale === '1080p' ? 8_000_000 : 5_000_000;
