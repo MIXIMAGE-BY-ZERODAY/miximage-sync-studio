@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>ZeroDay - ZFM Audio Mastering</title>
+    <meta name="description" content="ZeroDay (ZFM) - Professional high-precision audio mastering studio powered by Multi-Model AI Engine with 4-stem separation, Cover Art & Audio-Reactive Audiogram Video Studio, and AI Lyric & Subtitle Studio (.SRT/.SBV)." />
+    <meta property="og:title" content="ZeroDay - ZFM Audio Mastering" />
+    <meta property="og:description" content="ZeroDay (ZFM) - Professional high-precision audio mastering studio powered by Multi-Model AI Engine with 4-stem separation, Cover Art & Audio-Reactive Audiogram Video Studio, and AI Lyric & Subtitle Studio (.SRT/.SBV)." />
+
+    <!-- PWA & Mobile Web App Meta Tags -->
+    <link rel="manifest" href="./manifest.json" />
+    <meta name="theme-color" content="#F5F0E6" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ZFM Studio" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.jpg" />
+    <link rel="icon" type="image/png" href="./icon-192.png" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('./sw.js').catch(() => {});
+        });
+      }
+    </script>
+  </body>
+</html>
+

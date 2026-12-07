@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+downloads/
+.mimosa/
+.DS_Store
+*.log
+*.tsbuildinfo
+.env*
+!.env.example
+server.cjs
+server.cjs.map
