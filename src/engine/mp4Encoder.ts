@@ -1,4 +1,4 @@
-import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { Muxer, StreamTarget } from 'mp4-muxer';
 
 export interface OfflineMp4Config {
   width: number;
@@ -222,8 +222,26 @@ export async function exportVideoWithWebCodecs(
     throw new Error('WEBCODECS_UNSUPPORTED');
   }
 
+  const streamedParts: BlobPart[] = [];
+  let expectedStreamPosition = 0;
+  let streamWriteError: Error | null = null;
+  const target = new StreamTarget({
+    onData: (data, position) => {
+      if (position !== expectedStreamPosition) {
+        streamWriteError = new Error('MP4 stream received data out of order');
+        return;
+      }
+      const blobChunk = new Uint8Array(data.byteLength);
+      blobChunk.set(data);
+      streamedParts.push(blobChunk);
+      expectedStreamPosition += data.byteLength;
+    },
+    chunked: true,
+    chunkSize: 16 * 1024 * 1024,
+  });
+
   const muxer = new Muxer({
-    target: new ArrayBufferTarget(),
+    target,
     video: {
       codec: 'avc',
       width,
@@ -235,7 +253,8 @@ export async function exportVideoWithWebCodecs(
       numberOfChannels: codecs.audioChannels,
       sampleRate: codecs.audioSampleRate,
     },
-    fastStart: 'in-memory',
+    // Keep finalization lightweight by writing the MP4 sequentially in bounded chunks.
+    fastStart: false,
     firstTimestampBehavior: 'offset',
   });
 
@@ -361,11 +380,16 @@ export async function exportVideoWithWebCodecs(
 
     await Promise.all([videoEncoder.flush(), audioEncoder.flush()]);
     if (encoderFailure) throw encoderFailure;
+    if (signal?.aborted) throw new Error('RENDER_ABORTED');
+    onProgress(99, totalFrames, totalFrames);
+    await sleepMs(0);
 
     muxer.finalize();
+    if (streamWriteError) throw streamWriteError;
+
     onProgress(100, totalFrames, totalFrames);
 
-    return new Blob([muxer.target.buffer], { type: 'video/mp4' });
+    return new Blob(streamedParts, { type: 'video/mp4' });
   } finally {
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();

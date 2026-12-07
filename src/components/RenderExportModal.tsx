@@ -579,9 +579,15 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
           signal: controller.signal,
           onProgress: (pct, curFrame, totFrames) => {
             setProgressPct(Math.min(100, Math.round(progressOffset + pct * progressScale)));
-            setStatusText(
-              `กำลังเรนเดอร์ .MP4 เฟรมที่ ${curFrame.toLocaleString()} / ${totFrames.toLocaleString()} (${formatTime(durationSec)})`
-            );
+            if (curFrame >= totFrames && pct === 98) {
+              setStatusText('ประมวลผลครบทุกเฟรมแล้ว กำลังปิดไฟล์ MP4...');
+            } else if (curFrame >= totFrames && pct === 99) {
+              setStatusText('กำลังเตรียมไฟล์ MP4 สำหรับดาวน์โหลด...');
+            } else {
+              setStatusText(
+                `กำลังเรนเดอร์ .MP4 เฟรมที่ ${curFrame.toLocaleString()} / ${totFrames.toLocaleString()} (${formatTime(durationSec)})`
+              );
+            }
           },
         });
         outputFormat = {
