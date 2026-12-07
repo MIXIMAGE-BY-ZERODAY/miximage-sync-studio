@@ -786,10 +786,6 @@ export function renderStudioFrame(
     const gapY = Math.max(1.4 * scaleFactor, cellH * 0.28);
     const centerGap = Math.max(4.0 * scaleFactor, cellH * 0.85);
     const maxHalfRows = 10;
-    const columns: Array<{ x: number; exactRows: number; activeRows: number }> = [];
-    const rowColors = Array.from({ length: maxHalfRows }, (_, r) =>
-      rgbStr(sampleColor3(c1, cMid, c2, r / Math.max(1, maxHalfRows - 1)))
-    );
 
     for (let i = 0; i < cols; i++) {
       const u = i / (cols - 1);
@@ -800,81 +796,21 @@ export function renderStudioFrame(
       );
       const activeRows = Math.max(1, Math.ceil(exactRows));
       const x = xStart + i * stepX + (stepX - cellW) / 2;
-      columns.push({ x, exactRows, activeRows });
-    }
 
-    if (typeof oCtx.rect !== 'function') {
-      // Keep lightweight canvas mocks and older embedded contexts compatible.
-      for (const column of columns) {
-        for (let r = 0; r < column.activeRows; r++) {
-          const rowCol = sampleColor3(c1, cMid, c2, r / Math.max(1, maxHalfRows - 1));
-          const isTip = r === column.activeRows - 1;
-          const tipAlpha = isTip
-            ? Math.max(0.18, column.exactRows - Math.floor(column.exactRows) || 1)
-            : 1;
-          const yTop = -centerGap / 2 - (r + 1) * cellH - r * gapY;
-          const yBot = centerGap / 2 + r * (cellH + gapY);
-
-          oCtx.fillStyle = rgbStr(rowCol, 0.94 * tipAlpha);
-          oCtx.fillRect(column.x, yTop, cellW, cellH);
-          oCtx.fillStyle = rgbStr(rowCol, 0.86 * tipAlpha);
-          oCtx.fillRect(column.x, yBot, cellW, cellH);
-        }
-      }
-    } else {
-      // Draw full-opacity tiles in one path per color row. This avoids thousands of
-      // separate fillStyle changes and fillRect calls on long 1080p60 exports.
-      const partialTips: Array<{
-        x: number;
-        yTop: number;
-        yBot: number;
-        alpha: number;
-        row: number;
-      }> = [];
-      for (let r = 0; r < maxHalfRows; r++) {
+      for (let r = 0; r < activeRows; r++) {
+        const vFrac = r / Math.max(1, maxHalfRows - 1);
+        const isTip = r === activeRows - 1;
+        const tipAlpha = isTip ? Math.max(0.18, exactRows - Math.floor(exactRows) || 1) : 1;
+        const rowCol = sampleColor3(c1, cMid, c2, vFrac);
         const yTop = -centerGap / 2 - (r + 1) * cellH - r * gapY;
         const yBot = centerGap / 2 + r * (cellH + gapY);
-        oCtx.beginPath();
 
-        for (const column of columns) {
-          if (r >= column.activeRows) continue;
-          const isTip = r === column.activeRows - 1;
-          const tipAlpha = isTip
-            ? Math.max(0.18, column.exactRows - Math.floor(column.exactRows) || 1)
-            : 1;
+        oCtx.fillStyle = rgbStr(rowCol, 0.94 * tipAlpha);
+        oCtx.fillRect(x, yTop, cellW, cellH);
 
-          if (tipAlpha < 0.999) {
-            partialTips.push({ x: column.x, yTop, yBot, alpha: tipAlpha, row: r });
-          } else {
-            oCtx.rect(column.x, yTop, cellW, cellH);
-          }
-        }
-
-        oCtx.fillStyle = rowColors[r];
-        oCtx.globalAlpha = 0.94;
-        oCtx.fill();
-        oCtx.beginPath();
-        for (const column of columns) {
-          if (r < column.activeRows) {
-            const isTip = r === column.activeRows - 1;
-            const tipAlpha = isTip
-              ? Math.max(0.18, column.exactRows - Math.floor(column.exactRows) || 1)
-              : 1;
-            if (tipAlpha >= 0.999) oCtx.rect(column.x, yBot, cellW, cellH);
-          }
-        }
-        oCtx.globalAlpha = 0.86;
-        oCtx.fill();
+        oCtx.fillStyle = rgbStr(rowCol, 0.86 * tipAlpha);
+        oCtx.fillRect(x, yBot, cellW, cellH);
       }
-
-      for (const tip of partialTips) {
-        oCtx.fillStyle = rowColors[tip.row];
-        oCtx.globalAlpha = 0.94 * tip.alpha;
-        oCtx.fillRect(tip.x, tip.yTop, cellW, cellH);
-        oCtx.globalAlpha = 0.86 * tip.alpha;
-        oCtx.fillRect(tip.x, tip.yBot, cellW, cellH);
-      }
-      oCtx.globalAlpha = 1;
     }
   } else if (style === 'triple_sine') {
     // 14. Three Intertwined Glowing Sine Ribbons (Synced to Low, Mid, and High pitch bands without fake timer spin)
