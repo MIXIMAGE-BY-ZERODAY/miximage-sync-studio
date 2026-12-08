@@ -1,11 +1,9 @@
 {
-  "projectId": "psyched-camp-516804-g4",
-  "appId": "1:301398298321:web:ac481e7b142a6d4eda3ff0",
-  "apiKey": "AIzaSyDQHrz2X8DeWarH_cHoIWHNzhFqo3MF4Yw",
-  "authDomain": "psyched-camp-516804-g4.firebaseapp.com",
-  "storageBucket": "psyched-camp-516804-g4.firebasestorage.app",
-  "messagingSenderId": "301398298321",
-  "measurementId": "",
-  "oAuthClientId": "301398298321-32qmp7lagqjhjs756272i35v20umals6.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "projectId": "mix-image-ai-music",
+  "appId": "1:541290459434:web:551a7a0790631c8e8b2e53",
+  "apiKey": "AIzaSyAi7uk1NENAmTSxiYKv5G8KrcTp_Wdat6Y",
+  "authDomain": "mix-image-ai-music.firebaseapp.com",
+  "databaseURL": "https://mix-image-ai-music-default-rtdb.asia-southeast1.firebasedatabase.app",
+  "storageBucket": "mix-image-ai-music.firebasestorage.app",
+  "messagingSenderId": "541290459434"
 }
