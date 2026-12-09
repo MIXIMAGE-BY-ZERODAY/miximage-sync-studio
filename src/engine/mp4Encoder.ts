@@ -28,11 +28,91 @@ const H264_PROFILES = [
   'avc1.64002a', // High Profile Level 4.2 (1080p60)
   'avc1.4d002a', // Main Profile Level 4.2
   'avc1.42002a', // Baseline Profile Level 4.2
+  'avc1.640032', // High Profile Level 5.0 (fallback for high bitrate/portrait 1080p60)
   'avc1.640028', // High Profile Level 4.0 (1080p30)
   'avc1.4d0028', // Main Profile Level 4.0
   'avc1.420028', // Baseline Profile Level 4.0
   'avc1.42E01E', // Baseline Profile Level 3.0 (<= 720p)
 ];
+
+interface StreamChunk {
+  start: number;
+  data: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Accumulates MP4 StreamTarget chunks in bounded Uint8Array slices while supporting
+ * random-access patches (such as mp4-muxer patching the `mdat` header size during finalize()).
+ */
+export function createPatchableStreamAccumulator() {
+  const chunks: StreamChunk[] = [];
+  let totalLength = 0;
+
+  const write = (data: Uint8Array, position: number) => {
+    if (!Number.isInteger(position) || position < 0) {
+      throw new Error(`Invalid MP4 stream write position: ${position}`);
+    }
+    if (data.byteLength === 0) return;
+
+    // Fast path: sequential append
+    if (position === totalLength) {
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      chunks.push({ start: position, data: copy });
+      totalLength += data.byteLength;
+      return;
+    }
+
+    // Fill gap if writer ever seeks past current EOF
+    if (position > totalLength) {
+      const gapLen = position - totalLength;
+      chunks.push({ start: totalLength, data: new Uint8Array(gapLen) });
+      totalLength = position;
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      chunks.push({ start: position, data: copy });
+      totalLength += data.byteLength;
+      return;
+    }
+
+    // Random-access patch (e.g. mdat box size update at offset ~32 on finalize)
+    let srcOffset = 0;
+    let remaining = data.byteLength;
+    let curPos = position;
+
+    for (let i = 0; i < chunks.length && remaining > 0; i++) {
+      const chunk = chunks[i];
+      const chunkEnd = chunk.start + chunk.data.byteLength;
+      if (chunkEnd <= curPos) continue;
+      if (chunk.start >= curPos + remaining) break;
+
+      const localOffset = curPos - chunk.start;
+      const writable = Math.min(remaining, chunk.data.byteLength - localOffset);
+      chunk.data.set(data.subarray(srcOffset, srcOffset + writable), localOffset);
+      srcOffset += writable;
+      curPos += writable;
+      remaining -= writable;
+    }
+
+    // If patch extends beyond existing EOF, append the trailing bytes
+    if (remaining > 0) {
+      const tail = new Uint8Array(remaining);
+      tail.set(data.subarray(srcOffset));
+      chunks.push({ start: curPos, data: tail });
+      totalLength += remaining;
+    }
+  };
+
+  const toBlob = (mimeType = 'video/mp4') =>
+    new Blob(
+      chunks.map((c) => c.data),
+      { type: mimeType }
+    );
+
+  const getByteLength = () => totalLength;
+
+  return { write, toBlob, getByteLength };
+}
 
 export function isWebCodecsAvailable(): boolean {
   return (
@@ -222,19 +302,15 @@ export async function exportVideoWithWebCodecs(
     throw new Error('WEBCODECS_UNSUPPORTED');
   }
 
-  const streamedParts: BlobPart[] = [];
-  let expectedStreamPosition = 0;
+  const streamAccumulator = createPatchableStreamAccumulator();
   let streamWriteError: Error | null = null;
   const target = new StreamTarget({
     onData: (data, position) => {
-      if (position !== expectedStreamPosition) {
-        streamWriteError = new Error('MP4 stream received data out of order');
-        return;
+      try {
+        streamAccumulator.write(data, position);
+      } catch (err) {
+        streamWriteError = err instanceof Error ? err : new Error(String(err));
       }
-      const blobChunk = new Uint8Array(data.byteLength);
-      blobChunk.set(data);
-      streamedParts.push(blobChunk);
-      expectedStreamPosition += data.byteLength;
     },
     chunked: true,
     chunkSize: 16 * 1024 * 1024,
@@ -397,7 +473,7 @@ export async function exportVideoWithWebCodecs(
 
     onProgress(100, totalFrames, totalFrames);
 
-    return new Blob(streamedParts, { type: 'video/mp4' });
+    return streamAccumulator.toBlob('video/mp4');
   } finally {
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
