@@ -15,6 +15,10 @@ export interface RenderSurface {
   overlayCanvas: HTMLCanvasElement;
   glowCanvas: HTMLCanvasElement;
   workCanvas: HTMLCanvasElement;
+  baseCtx?: CanvasRenderingContext2D;
+  overlayCtx?: CanvasRenderingContext2D;
+  glowCtx?: CanvasRenderingContext2D;
+  workCtx?: CanvasRenderingContext2D;
   width: number;
   height: number;
 }
@@ -61,8 +65,8 @@ export function updateRenderSurfaceBase(
   srcH: number,
   fitMode: FitMode
 ): void {
-  const { baseCanvas, width: targetW, height: targetH } = surface;
-  const ctx = baseCanvas.getContext('2d')!;
+  const { baseCanvas, glowCanvas, width: targetW, height: targetH } = surface;
+  const ctx = surface.baseCtx ?? baseCanvas.getContext('2d')!;
   ctx.clearRect(0, 0, targetW, targetH);
   const geom = computeFitGeometry(srcW, srcH, targetW, targetH);
 
@@ -99,22 +103,31 @@ export function updateRenderSurfaceBase(
     drawDarkBackdrop();
     ctx.drawImage(source, geom.cover.x, geom.cover.y, geom.cover.w, geom.cover.h);
   } else {
-    // blur_pad: Gaussian blurred cover background dimmed by 55% (0.45 brightness) + centered full image
+    // blur_pad: fast bilinear-blurred cover background dimmed by ~55% + centered full image
     drawDarkBackdrop();
-    const blurScale = Math.max(12, Math.round(Math.min(targetW, targetH) * 0.032));
-    ctx.save();
-    ctx.filter = `blur(${blurScale}px) brightness(0.45)`;
-    const pad = blurScale * 2;
-    ctx.drawImage(
+    const gCtx = surface.glowCtx ?? glowCanvas.getContext('2d')!;
+    const gw = glowCanvas.width;
+    const gh = glowCanvas.height;
+    gCtx.clearRect(0, 0, gw, gh);
+    gCtx.imageSmoothingEnabled = true;
+    gCtx.imageSmoothingQuality = 'medium';
+    const scaleX = gw / targetW;
+    const scaleY = gh / targetH;
+    gCtx.drawImage(
       source,
-      geom.cover.x - pad,
-      geom.cover.y - pad,
-      geom.cover.w + pad * 2,
-      geom.cover.h + pad * 2
+      geom.cover.x * scaleX,
+      geom.cover.y * scaleY,
+      geom.cover.w * scaleX,
+      geom.cover.h * scaleY
     );
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'medium';
+    ctx.drawImage(glowCanvas, 0, 0, targetW, targetH);
     ctx.restore();
 
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    ctx.fillStyle = 'rgba(5, 8, 16, 0.56)';
     ctx.fillRect(0, 0, targetW, targetH);
 
     ctx.drawImage(
@@ -145,18 +158,22 @@ export function createRenderSurface(
   overlayCanvas.height = targetH;
 
   const glowCanvas = document.createElement('canvas');
-  glowCanvas.width = Math.max(96, Math.round(targetW / 4));
-  glowCanvas.height = Math.max(96, Math.round(targetH / 4));
+  glowCanvas.width = Math.max(48, Math.round(targetW / 10));
+  glowCanvas.height = Math.max(48, Math.round(targetH / 10));
 
   const workCanvas = document.createElement('canvas');
-  workCanvas.width = Math.max(96, Math.round(targetW / 2));
-  workCanvas.height = Math.max(96, Math.round(targetH / 2));
+  workCanvas.width = Math.max(96, Math.round(targetW / 4));
+  workCanvas.height = Math.max(96, Math.round(targetH / 4));
 
   const surface: RenderSurface = {
     baseCanvas,
     overlayCanvas,
     glowCanvas,
     workCanvas,
+    baseCtx: baseCanvas.getContext('2d')!,
+    overlayCtx: overlayCanvas.getContext('2d')!,
+    glowCtx: glowCanvas.getContext('2d')!,
+    workCtx: workCanvas.getContext('2d')!,
     width: targetW,
     height: targetH,
   };
@@ -299,8 +316,8 @@ export function renderStudioFrame(
     return;
   }
 
-  // 2. Draw 15 Waveform Styles synced 100% to the Song's True Pitch & Beat Spectrum (specCol)
-  const oCtx = overlayCanvas.getContext('2d')!;
+  // 2. Draw 20 Waveform Styles synced 100% to the Song's True Pitch & Beat Spectrum (specCol)
+  const oCtx = surface.overlayCtx ?? overlayCanvas.getContext('2d')!;
   oCtx.clearRect(0, 0, w, h);
   const anchorX = w * wfLayout.posX;
   const anchorY = h * wfLayout.posY;
@@ -380,7 +397,7 @@ export function renderStudioFrame(
       oCtx.fillRect(x, yTop, barW, bh);
     }
   } else if (style === 'layered_fluid') {
-    // 2. Symmetrical Rounded Pill Capsules (Image 1: True center-outward spectrum sync without rigid 3-lobe lock)
+    // 2. Symmetrical Rounded Pill Capsules (batched gradient passes for high-FPS offline render)
     const count = 31;
     const step = spanW / count;
     const barW = Math.max(5 * scaleFactor, step * 0.44);
@@ -388,28 +405,35 @@ export function renderStudioFrame(
     oCtx.lineCap = 'round';
     oCtx.lineWidth = barW;
 
+    const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
       const val = sampleMusicalSpec(specCol, u, true);
-      const halfH = Math.max(
+      halfHeights[i] = Math.max(
         barW * 0.42,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
       );
+    }
+
+    oCtx.strokeStyle = makeSpanGrad(0.86);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
       const x = xStart + (i + 0.5) * step;
-      const col = sampleColor3(c1, cMid, c2, u);
-      const coreCol = lerpColor(col, [255, 255, 255], 0.24);
-
-      const vGrad = oCtx.createLinearGradient(x, -halfH, x, halfH);
-      vGrad.addColorStop(0, rgbStr(col, 0.82));
-      vGrad.addColorStop(0.5, rgbStr(coreCol, 0.98));
-      vGrad.addColorStop(1, rgbStr(col, 0.82));
-
-      oCtx.strokeStyle = vGrad;
-      oCtx.beginPath();
+      const halfH = halfHeights[i];
       oCtx.moveTo(x, -halfH);
       oCtx.lineTo(x, halfH);
-      oCtx.stroke();
     }
+    oCtx.stroke();
+
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      const coreH = halfHeights[i] * 0.42;
+      oCtx.moveTo(x, -coreH);
+      oCtx.lineTo(x, coreH);
+    }
+    oCtx.stroke();
   } else if (style === 'dot_halftone') {
     // 3. Symmetrical Halftone Dot Columns
     const cols = 54;
@@ -524,67 +548,104 @@ export function renderStudioFrame(
       oCtx.stroke();
     }
   } else if (style === 'mirror_needles') {
-    // 7. Symmetrical Vertical Needles with Soft Feathered Tips
+    // 7. Symmetrical Vertical Needles with Soft Feathered Tips (batched gradient passes)
     const count = 84;
     const step = spanW / count;
     const maxHalfH = h * 0.16;
     oCtx.lineWidth = Math.max(1.6, 2.7 * scaleFactor);
     oCtx.lineCap = 'round';
 
+    const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
       const val = sampleMusicalSpec(specCol, u, true);
-      const col = sampleColor3(c1, cMid, c2, u);
-      const halfH = Math.max(
+      halfHeights[i] = Math.max(
         2.2 * scaleFactor,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
       );
+    }
+
+    oCtx.strokeStyle = makeSpanGrad(0.36);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
       const x = xStart + (i + 0.5) * step;
-
-      const vGrad = oCtx.createLinearGradient(x, -halfH, x, halfH);
-      vGrad.addColorStop(0, rgbStr(col, 0.28));
-      vGrad.addColorStop(0.5, rgbStr(lerpColor(col, [255, 255, 255], 0.25), 0.96));
-      vGrad.addColorStop(1, rgbStr(col, 0.28));
-
-      oCtx.strokeStyle = vGrad;
-      oCtx.beginPath();
+      const halfH = halfHeights[i];
       oCtx.moveTo(x, -halfH);
       oCtx.lineTo(x, halfH);
-      oCtx.stroke();
     }
+    oCtx.stroke();
+
+    oCtx.strokeStyle = makeSpanGrad(0.88);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      const midH = halfHeights[i] * 0.58;
+      oCtx.moveTo(x, -midH);
+      oCtx.lineTo(x, midH);
+    }
+    oCtx.stroke();
+
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      const coreH = halfHeights[i] * 0.24;
+      oCtx.moveTo(x, -coreH);
+      oCtx.lineTo(x, coreH);
+    }
+    oCtx.stroke();
   } else if (style === 'silk_aura') {
-    // 8. Soft Feathered Silk Aurora Curtain
+    // 8. Soft Feathered Silk Aurora Curtain (3 batched passes instead of 120 gradients/frame)
     const count = 120;
     const step = spanW / count;
     const maxHalfH = h * 0.175;
     oCtx.lineWidth = Math.max(2.0, step * 1.15);
     oCtx.lineCap = 'round';
 
+    const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
       const val = sampleMusicalSpec(specCol, u, true);
-      const col = sampleColor3(c1, cMid, c2, u);
-      const halfH = Math.max(
+      halfHeights[i] = Math.max(
         3.5 * scaleFactor,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
       );
+    }
+
+    // Outer feathered veil
+    oCtx.strokeStyle = makeSpanGrad(0.28);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
       const x = xStart + i * step;
-
-      const vGrad = oCtx.createLinearGradient(x, -halfH, x, halfH);
-      vGrad.addColorStop(0, rgbStr(col, 0));
-      vGrad.addColorStop(0.25, rgbStr(col, 0.44));
-      vGrad.addColorStop(0.5, rgbStr(lerpColor(col, [255, 255, 255], 0.32), 0.85));
-      vGrad.addColorStop(0.75, rgbStr(col, 0.44));
-      vGrad.addColorStop(1, rgbStr(col, 0));
-
-      oCtx.strokeStyle = vGrad;
-      oCtx.beginPath();
+      const halfH = halfHeights[i];
       oCtx.moveTo(x, -halfH);
       oCtx.lineTo(x, halfH);
-      oCtx.stroke();
     }
+    oCtx.stroke();
+
+    // Mid luminous curtain
+    oCtx.strokeStyle = makeSpanGrad(0.5);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + i * step;
+      const midH = halfHeights[i] * 0.62;
+      oCtx.moveTo(x, -midH);
+      oCtx.lineTo(x, midH);
+    }
+    oCtx.stroke();
+
+    // Inner bright silk core
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.56)';
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + i * step;
+      const coreH = halfHeights[i] * 0.26;
+      oCtx.moveTo(x, -coreH);
+      oCtx.lineTo(x, coreH);
+    }
+    oCtx.stroke();
   } else if (style === 'prism_peaks') {
-    // 9. Inner-Glow Gradient Pill Capsules (Image 2: True pitch/beat-synced capsules without artificial timer cadence)
+    // 9. Inner-Glow Gradient Pill Capsules (batched layered passes)
     const count = 39;
     const step = spanW / count;
     const barW = Math.max(5.5 * scaleFactor, step * 0.64);
@@ -593,52 +654,81 @@ export function renderStudioFrame(
     oCtx.lineWidth = barW;
 
     const coreCol = lerpColor(c1, [255, 255, 255], 0.28);
-
+    const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
       const val = sampleMusicalSpec(specCol, u, true);
-      const halfH = Math.max(
+      halfHeights[i] = Math.max(
         barW * 0.42,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
       );
+    }
+
+    oCtx.strokeStyle = rgbStr(c2, 0.78);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
       const x = xStart + (i + 0.5) * step;
-
-      const vGrad = oCtx.createLinearGradient(x, -halfH, x, halfH);
-      vGrad.addColorStop(0, rgbStr(c2, 0.76));
-      vGrad.addColorStop(0.26, rgbStr(cMid, 0.94));
-      vGrad.addColorStop(0.5, rgbStr(coreCol, 1.0));
-      vGrad.addColorStop(0.74, rgbStr(cMid, 0.94));
-      vGrad.addColorStop(1, rgbStr(c2, 0.76));
-
-      oCtx.strokeStyle = vGrad;
-      oCtx.beginPath();
+      const halfH = halfHeights[i];
       oCtx.moveTo(x, -halfH);
       oCtx.lineTo(x, halfH);
-      oCtx.stroke();
     }
+    oCtx.stroke();
+
+    oCtx.strokeStyle = rgbStr(cMid, 0.94);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      const midH = halfHeights[i] * 0.68;
+      oCtx.moveTo(x, -midH);
+      oCtx.lineTo(x, midH);
+    }
+    oCtx.stroke();
+
+    oCtx.strokeStyle = rgbStr(coreCol, 0.98);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      const coreH = halfHeights[i] * 0.34;
+      oCtx.moveTo(x, -coreH);
+      oCtx.lineTo(x, coreH);
+    }
+    oCtx.stroke();
   } else if (style === 'brush_spectrum') {
-    // 10. Painterly Soft Brush Spectrum Band (Pure pitch spectrum without fake timer ripple)
+    // 10. Painterly Soft Brush Spectrum Band (batched horizontal gradient fills)
     const count = 110;
     const step = spanW / count;
     const maxHalfH = h * 0.155;
+    const rectW = Math.max(1.8, step * 0.9);
 
+    const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
       const val = sampleMusicalSpec(specCol, u, false);
-      const col = sampleColor3(c1, cMid, c2, u);
-      const halfH = Math.max(
+      halfHeights[i] = Math.max(
         2 * scaleFactor,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
       );
+    }
+
+    oCtx.fillStyle = makeSpanGrad(0.32);
+    for (let i = 0; i < count; i++) {
       const x = xStart + i * step;
+      const halfH = halfHeights[i];
+      oCtx.fillRect(x, -halfH, rectW, halfH * 2);
+    }
 
-      const vGrad = oCtx.createLinearGradient(x, -halfH, x, halfH);
-      vGrad.addColorStop(0, rgbStr(col, 0.18));
-      vGrad.addColorStop(0.5, rgbStr(lerpColor(col, [255, 255, 255], 0.28), 0.9));
-      vGrad.addColorStop(1, rgbStr(col, 0.18));
+    oCtx.fillStyle = makeSpanGrad(0.76);
+    for (let i = 0; i < count; i++) {
+      const x = xStart + i * step;
+      const midH = halfHeights[i] * 0.54;
+      oCtx.fillRect(x, -midH, rectW, midH * 2);
+    }
 
-      oCtx.fillStyle = vGrad;
-      oCtx.fillRect(x, -halfH, Math.max(1.8, step * 0.9), halfH * 2);
+    oCtx.fillStyle = 'rgba(255, 255, 255, 0.36)';
+    for (let i = 0; i < count; i++) {
+      const x = xStart + i * step;
+      const coreH = halfHeights[i] * 0.22;
+      oCtx.fillRect(x, -coreH, rectW, coreH * 2);
     }
   } else if (style === 'harmonic_waves') {
     // 11. Overlapping Harmonic Ribbons (Driven by Low, Mid, and High musical pitch regions without fake phase scrolling)
@@ -1155,35 +1245,33 @@ export function renderStudioFrame(
 
   oCtx.restore();
 
-  // 3. 3-Layer Soft Atmospheric Neon Bloom ("ฟุ้งและนุ่มนวล") scaled by user opacity
-  // Layer 3A: Wide Dreamy Atmospheric Aura (low-res glowCanvas upscaled)
-  const gCtx = glowCanvas.getContext('2d')!;
-  gCtx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
-  gCtx.save();
-  const wideBlurPx = Math.max(4, Math.round(18 * (glowCanvas.width / w) * scaleFactor * 3));
-  gCtx.filter = `blur(${wideBlurPx}px)`;
-  gCtx.drawImage(overlayCanvas, 0, 0, glowCanvas.width, glowCanvas.height);
-  gCtx.restore();
-
-  // Layer 3B: Medium Soft Neon Halo (workCanvas - half-res for 4x faster GPU/CPU blur)
-  const wCtx = workCanvas.getContext('2d')!;
+  // 3. Fast 2-Stage Hardware Bilinear Pyramid Bloom (zero CSS ctx.filter blur overhead)
+  // Stage 3A: Quarter-res medium neon halo (workCanvas)
+  const wCtx = surface.workCtx ?? workCanvas.getContext('2d')!;
   wCtx.clearRect(0, 0, workCanvas.width, workCanvas.height);
-  wCtx.save();
-  const medBlurPx = Math.max(2, Math.round(11 * (workCanvas.width / w) * scaleFactor));
-  wCtx.filter = `blur(${medBlurPx}px)`;
+  wCtx.imageSmoothingEnabled = true;
+  wCtx.imageSmoothingQuality = 'medium';
   wCtx.drawImage(overlayCanvas, 0, 0, workCanvas.width, workCanvas.height);
-  wCtx.restore();
+
+  // Stage 3B: Tenth-res wide dreamy atmospheric aura (glowCanvas, chained from workCanvas)
+  const gCtx = surface.glowCtx ?? glowCanvas.getContext('2d')!;
+  gCtx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
+  gCtx.imageSmoothingEnabled = true;
+  gCtx.imageSmoothingQuality = 'medium';
+  gCtx.drawImage(workCanvas, 0, 0, glowCanvas.width, glowCanvas.height);
 
   targetCtx.save();
+  targetCtx.imageSmoothingEnabled = true;
+  targetCtx.imageSmoothingQuality = 'medium';
   targetCtx.globalCompositeOperation = 'lighter';
   // Wide atmospheric bloom
-  targetCtx.globalAlpha = 0.92 * wfLayout.opacity;
+  targetCtx.globalAlpha = 0.88 * wfLayout.opacity;
   targetCtx.drawImage(glowCanvas, 0, 0, w, h);
   // Medium silky halo
-  targetCtx.globalAlpha = 0.68 * wfLayout.opacity;
+  targetCtx.globalAlpha = 0.62 * wfLayout.opacity;
   targetCtx.drawImage(workCanvas, 0, 0, w, h);
-  // Softly feathered core waveform
-  targetCtx.globalAlpha = 0.88 * wfLayout.opacity;
+  // Crisp core waveform
+  targetCtx.globalAlpha = 0.9 * wfLayout.opacity;
   targetCtx.drawImage(overlayCanvas, 0, 0, w, h);
   targetCtx.restore();
 }

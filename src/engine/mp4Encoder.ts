@@ -18,6 +18,7 @@ export interface OfflineMp4Config {
 
 interface SupportedCodecs {
   videoCodec: string;
+  hardwareAcceleration: HardwareAcceleration;
   audioCodec: 'aac' | 'opus';
   audioCodecString: string;
   audioSampleRate: number;
@@ -134,23 +135,30 @@ export async function probeWebCodecsMp4Support(
   if (!isWebCodecsAvailable()) return null;
 
   let videoCodec: string | null = null;
-  for (const candidate of H264_PROFILES) {
-    try {
-      const support = await VideoEncoder.isConfigSupported({
-        codec: candidate,
-        width,
-        height,
-        bitrate: videoBitrate,
-        framerate: fps,
-        hardwareAcceleration: 'no-preference',
-      });
-      if (support.supported) {
-        videoCodec = candidate;
-        break;
+  let hardwareAcceleration: HardwareAcceleration = 'no-preference';
+  const accelCandidates: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+
+  for (const accel of accelCandidates) {
+    for (const candidate of H264_PROFILES) {
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          codec: candidate,
+          width,
+          height,
+          bitrate: videoBitrate,
+          framerate: fps,
+          hardwareAcceleration: accel,
+        });
+        if (support.supported) {
+          videoCodec = candidate;
+          hardwareAcceleration = accel;
+          break;
+        }
+      } catch {
+        // Try next H.264 profile
       }
-    } catch {
-      // Try next H.264 profile
     }
+    if (videoCodec) break;
   }
   if (!videoCodec) return null;
 
@@ -169,6 +177,7 @@ export async function probeWebCodecsMp4Support(
       if (support.supported) {
         return {
           videoCodec,
+          hardwareAcceleration,
           audioCodec: 'aac',
           audioCodecString: 'mp4a.40.2',
           audioSampleRate: sr,
@@ -191,6 +200,7 @@ export async function probeWebCodecsMp4Support(
       if (support.supported) {
         return {
           videoCodec,
+          hardwareAcceleration,
           audioCodec: 'opus',
           audioCodecString: 'opus',
           audioSampleRate: sr,
@@ -268,6 +278,55 @@ async function prepareChannelData(
 }
 
 const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function waitForEncoderQueue(
+  encoder: VideoEncoder | AudioEncoder,
+  maxQueueSize: number,
+  signal: AbortSignal | undefined,
+  getFailure: () => Error | null
+): Promise<void> {
+  if (encoder.encodeQueueSize <= maxQueueSize) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      encoder.removeEventListener('dequeue', onCheck);
+      signal?.removeEventListener('abort', onAbort);
+      clearTimeout(fallbackTimer);
+    };
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => finish(new Error('RENDER_ABORTED'));
+    const onCheck = () => {
+      if (signal?.aborted) {
+        finish(new Error('RENDER_ABORTED'));
+        return;
+      }
+      const fail = getFailure();
+      if (fail) {
+        finish(fail);
+        return;
+      }
+      if (encoder.encodeQueueSize <= maxQueueSize || encoder.state !== 'configured') {
+        finish();
+      }
+    };
+
+    // Event-driven wakeup as soon as hardware/software encoder dequeues a frame
+    encoder.addEventListener('dequeue', onCheck);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    // Safety fallback in case a platform does not emit dequeue timely
+    const fallbackTimer = setTimeout(onCheck, 20);
+    onCheck();
+  });
+}
 
 export async function exportVideoWithWebCodecs(
   config: OfflineMp4Config
@@ -361,7 +420,7 @@ export async function exportVideoWithWebCodecs(
       height,
       bitrate: videoBitrate,
       framerate: fps,
-      hardwareAcceleration: 'no-preference',
+      hardwareAcceleration: codecs.hardwareAcceleration,
     });
 
     audioEncoder.configure({
@@ -384,12 +443,17 @@ export async function exportVideoWithWebCodecs(
     const totalAudioFrames = Math.max(1, Math.round(durationSec * codecs.audioSampleRate));
     const chunkFrames = 4096;
 
+    const reusablePlanarBuffer = new Float32Array(chunkFrames * codecs.audioChannels);
+
     for (let offset = 0; offset < totalAudioFrames; offset += chunkFrames) {
       if (signal?.aborted) throw new Error('RENDER_ABORTED');
       if (encoderFailure) throw encoderFailure;
 
       const count = Math.min(chunkFrames, totalAudioFrames - offset);
-      const planarBuffer = new Float32Array(count * codecs.audioChannels);
+      const planarBuffer =
+        count === chunkFrames
+          ? reusablePlanarBuffer
+          : new Float32Array(count * codecs.audioChannels);
       for (let ch = 0; ch < codecs.audioChannels; ch++) {
         const chSrc = channelData[ch];
         const dstStart = ch * count;
@@ -411,9 +475,7 @@ export async function exportVideoWithWebCodecs(
       audioData.close();
 
       while (audioEncoder.encodeQueueSize > 32) {
-        if (signal?.aborted) throw new Error('RENDER_ABORTED');
-        if (encoderFailure) throw encoderFailure;
-        await sleepMs(2);
+        await waitForEncoderQueue(audioEncoder, 32, signal, () => encoderFailure);
       }
     }
 
@@ -440,10 +502,8 @@ export async function exportVideoWithWebCodecs(
       videoEncoder.encode(videoFrame, { keyFrame: f % keyframeInterval === 0 });
       videoFrame.close();
 
-      while (videoEncoder.encodeQueueSize > 8) {
-        if (signal?.aborted) throw new Error('RENDER_ABORTED');
-        if (encoderFailure) throw encoderFailure;
-        await sleepMs(4);
+      while (videoEncoder.encodeQueueSize > 16) {
+        await waitForEncoderQueue(videoEncoder, 16, signal, () => encoderFailure);
       }
 
       const now = performance.now();
