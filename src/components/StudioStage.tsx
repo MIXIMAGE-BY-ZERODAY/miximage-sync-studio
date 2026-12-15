@@ -242,6 +242,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
               data-scale={waveformLayout.scale.toFixed(2)}
               data-scale-x={(waveformLayout.scaleX ?? waveformLayout.scale).toFixed(2)}
               data-scale-y={(waveformLayout.scaleY ?? waveformLayout.scale).toFixed(2)}
+              data-animation={waveformLayout.animationMode ?? 'spectrum'}
               data-opacity={waveformLayout.opacity.toFixed(2)}
               data-playing={isPlaying ? 'true' : 'false'}
               onPointerDown={handlePointerDown}

@@ -107,9 +107,28 @@ test('WaveformLayoutConfig defaults and clamping enforce valid ranges', () => {
     scaleX: 0.1,
     scaleY: 3.5,
     opacity: 0.8,
+    animationMode: 'recorder',
   });
   assert.equal(independent.scaleX, 0.3);
   assert.equal(independent.scaleY, 2.5);
+  assert.equal(independent.animationMode, 'recorder');
+});
+
+test('sampleDspAtTime supports spectrum, recorder, and timeline animation modes', () => {
+  const samples = generateDemoBassTrack(6, 22050);
+  const dsp = analyzeAudioSamples(samples, 22050, 30, 64);
+  assert.equal(dsp.ampEnv.length, dsp.totalFrames);
+
+  const specOut = new Float32Array(64);
+  const recEarly = sampleDspAtTime(dsp, 0.5, specOut, 'recorder');
+  assert.ok(recEarly.progress > 0 && recEarly.progress < 0.2);
+  // Early in the track (< 3s window), left edge before t=0 is zero while right edge has live signal
+  assert.equal(specOut[0], 0);
+  assert.ok(specOut[63] >= 0);
+
+  const tlMid = sampleDspAtTime(dsp, 3.0, specOut, 'timeline');
+  assert.ok(Math.abs(tlMid.progress - 0.5) < 0.05);
+  assert.ok(specOut.some((v) => v > 0.1));
 });
 
 test('buildSymmetricSmoothProfile guarantees exact left-right symmetry and smoothness', () => {
@@ -339,21 +358,27 @@ test('renderStudioFrame executes without errors across all 20 styles (including 
   };
   const specCol = new Float32Array(64).fill(0.5);
 
-  for (const style of WAVEFORM_STYLES) {
-    assert.doesNotThrow(() => {
-      renderStudioFrame(
-        targetCanvas.getContext('2d') as any,
-        surface as any,
-        specCol,
-        0.5,
-        style.key,
-        'cyberpunk',
-        1.0,
-        12,
-        { ...getDefaultWaveformLayout(style.key), scaleX: 1.55, scaleY: 0.7 },
-        0.5
-      );
-    }, `renderStudioFrame threw on style ${style.key}`);
+  for (const animMode of ['spectrum', 'recorder', 'timeline'] as const) {
+    for (const style of WAVEFORM_STYLES) {
+      assert.doesNotThrow(() => {
+        renderStudioFrame(
+          targetCanvas.getContext('2d') as any,
+          surface as any,
+          specCol,
+          0.5,
+          style.key,
+          'cyberpunk',
+          1.0,
+          12,
+          { ...getDefaultWaveformLayout(style.key), scaleX: 1.55, scaleY: 0.7, animationMode: animMode },
+          0.5,
+          undefined,
+          true,
+          0.45,
+          2.5
+        );
+      }, `renderStudioFrame threw on style ${style.key} in mode ${animMode}`);
+    }
   }
 
   assert.doesNotThrow(() => {

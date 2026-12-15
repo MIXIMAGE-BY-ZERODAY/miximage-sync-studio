@@ -32,6 +32,7 @@ import {
   SUPPORTED_VIDEO_EXTENSIONS,
   VideoAudioMode,
   VideoLoopMode,
+  WAVEFORM_ANIMATION_MODES,
   WAVEFORM_STYLES,
   WaveformColorMix,
   WaveformLayoutConfig,
@@ -756,6 +757,114 @@ export const ControlRail = React.memo<ControlRailProps>(({
               </button>
             );
           })}
+        </div>
+
+        {/* Animation Style Picker (Spectrum / Timeline / Recorder-style) */}
+        <div
+          className={`flex flex-col gap-1.5 pt-1 transition-opacity ${
+            !showWaveform ? 'opacity-50' : 'opacity-100'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold tracking-wider text-engraved-sub">
+              รูปแบบการเคลื่อนไหวคลื่น (Animation Style)
+            </span>
+            <span className="text-[10px] font-mono font-semibold text-engraved">
+              {WAVEFORM_ANIMATION_MODES.find(
+                (m) => m.key === (waveformLayout.animationMode ?? 'spectrum')
+              )?.enLabel ?? 'Spectrum'}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {WAVEFORM_ANIMATION_MODES.map((mode) => {
+              const active = (waveformLayout.animationMode ?? 'spectrum') === mode.key;
+              return (
+                <button
+                  key={mode.key}
+                  type="button"
+                  onClick={() => {
+                    onChangeShowWaveform(true);
+                    updateLayout({ animationMode: mode.key });
+                  }}
+                  aria-pressed={active}
+                  title={`${mode.enLabel} — ${mode.description}`}
+                  className={`p-2 rounded-xl text-left flex flex-col gap-1 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 ${
+                    active ? 'metal-btn-active' : 'metal-btn-3d'
+                  }`}
+                >
+                  <div
+                    className={`w-full h-7 rounded-lg flex items-center justify-center px-1.5 ${
+                      active ? 'bg-white/15' : 'bg-slate-900/10'
+                    }`}
+                  >
+                    {mode.key === 'spectrum' && (
+                      <svg
+                        viewBox="0 0 64 20"
+                        className="w-full h-4"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        aria-hidden="true"
+                      >
+                        <line x1="6" y1="8" x2="6" y2="12" />
+                        <line x1="12" y1="5" x2="12" y2="15" />
+                        <line x1="18" y1="7" x2="18" y2="13" />
+                        <line x1="24" y1="3" x2="24" y2="17" />
+                        <line x1="32" y1="2" x2="32" y2="18" />
+                        <line x1="40" y1="3" x2="40" y2="17" />
+                        <line x1="46" y1="7" x2="46" y2="13" />
+                        <line x1="52" y1="5" x2="52" y2="15" />
+                        <line x1="58" y1="8" x2="58" y2="12" />
+                      </svg>
+                    )}
+                    {mode.key === 'timeline' && (
+                      <svg
+                        viewBox="0 0 64 20"
+                        className="w-full h-4"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M2 10 L7 7 L11 14 L16 4 L21 15 L26 6 L31 12 L34 10" />
+                        <line x1="35" y1="2" x2="35" y2="18" strokeWidth="2.2" />
+                        <path
+                          d="M37 10 L42 6 L47 14 L52 7 L57 12 L62 10"
+                          opacity="0.38"
+                        />
+                      </svg>
+                    )}
+                    {mode.key === 'recorder' && (
+                      <svg
+                        viewBox="0 0 64 20"
+                        className="w-full h-4"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M2 10 Q5 7 8 10 T14 10 T20 10 Q23 4 26 10 T32 10 Q36 2 40 10 T48 10 Q52 3 56 10 T62 10" />
+                      </svg>
+                    )}
+                  </div>
+                  <div className="text-[11px] font-bold leading-tight truncate">
+                    {mode.enLabel}
+                  </div>
+                  <div
+                    className={`text-[9.5px] leading-tight line-clamp-2 ${
+                      active ? 'text-slate-200' : 'text-engraved-sub'
+                    }`}
+                  >
+                    {mode.description}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Preset Color Themes: Classic (4), Two-Tone (5), Gradient (5) */}

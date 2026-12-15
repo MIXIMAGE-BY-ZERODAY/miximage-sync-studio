@@ -537,7 +537,13 @@ function StudioWorkspace() {
         ? songPos % (dsp.durationSec || 16)
         : Math.min(songPos, dsp.durationSec);
       const specCol = new Float32Array(64);
-      const { bassVal, onsetFlux, exactFrame } = sampleDspAtTime(dsp, audioTime, specCol);
+      const animMode = wfLayout.animationMode ?? 'spectrum';
+      const { bassVal, onsetFlux, exactFrame, progress } = sampleDspAtTime(
+        dsp,
+        audioTime,
+        specCol,
+        animMode
+      );
 
       renderStudioFrame(
         ctx,
@@ -551,7 +557,9 @@ function StudioWorkspace() {
         wfLayout,
         onsetFlux,
         cMix,
-        isWfVisible
+        isWfVisible,
+        progress,
+        audioTime
       );
       return { bassVal, onsetFlux };
     },

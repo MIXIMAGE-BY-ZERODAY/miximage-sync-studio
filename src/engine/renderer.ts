@@ -326,9 +326,53 @@ export function buildSymmetricSmoothProfile(
 }
 
 /**
+ * Samples a linear time-series profile (left = past/start, right = live/end)
+ * for Recorder-style scrolling envelopes and Timeline song progress views.
+ */
+export function buildLinearTimeProfile(
+  specCol: Float32Array | number[],
+  count: number,
+  options: SymmetricProfileOptions = {}
+): Float32Array {
+  const {
+    gamma = 1.0,
+    smoothPasses = 2,
+    edgeFloor = 0.0,
+  } = options;
+
+  const out = new Float32Array(count);
+  if (count <= 0) return out;
+
+  for (let i = 0; i < count; i++) {
+    const u = count <= 1 ? 0.5 : i / (count - 1);
+    const s =
+      sampleSpec(specCol, Math.max(0, u - 0.025)) * 0.2 +
+      sampleSpec(specCol, u) * 0.6 +
+      sampleSpec(specCol, Math.min(1, u + 0.025)) * 0.2;
+    // Gentle outer 6% edge taper so entering/exiting ends feel silky
+    const edgeDist = Math.min(u, 1 - u);
+    const edgeFade = edgeDist < 0.06 ? edgeFloor + (1 - edgeFloor) * (edgeDist / 0.06) : 1.0;
+    out[i] = Math.pow(Math.max(0, s), gamma) * edgeFade;
+  }
+
+  const tmp = new Float32Array(count);
+  const passes = Math.min(3, Math.max(1, Math.round(smoothPasses * 0.5)));
+  for (let p = 0; p < passes; p++) {
+    tmp[0] = out[0] * 0.75 + out[Math.min(1, count - 1)] * 0.25;
+    tmp[count - 1] = out[count - 1] * 0.75 + out[Math.max(0, count - 2)] * 0.25;
+    for (let i = 1; i < count - 1; i++) {
+      tmp[i] = out[i - 1] * 0.25 + out[i] * 0.5 + out[i + 1] * 0.25;
+    }
+    out.set(tmp);
+  }
+
+  return out;
+}
+
+/**
  * Renders a single frame onto `targetCtx`:
  * 1) Background Artwork = Bass-Sync Physics (20Hz-150Hz Sub-bass & Kick Onset Zoom/Shake/Flash)
- * 2) Foreground Waveform = True 64-band Musical Pitch/Beat Sync (zero fake oscillation, silky liquid motion)
+ * 2) Foreground Waveform = Spectrum, Timeline, or Recorder-style Live Envelope
  */
 export function renderStudioFrame(
   targetCtx: CanvasRenderingContext2D,
@@ -342,7 +386,9 @@ export function renderStudioFrame(
   layout?: WaveformLayoutConfig,
   onsetFlux?: number,
   customColors?: WaveformColorMix,
-  showWaveform = true
+  showWaveform = true,
+  playbackProgress = 1,
+  timeSec = 0
 ): void {
   const { width: w, height: h, baseCanvas, overlayCanvas, glowCanvas, workCanvas } = surface;
   const theme = COLOR_THEMES[themeKey] ?? COLOR_THEMES.cyberpunk;
@@ -398,10 +444,21 @@ export function renderStudioFrame(
   const anchorY = h * wfLayout.posY;
   const wfScaleX = wfLayout.scaleX ?? wfLayout.scale;
   const wfScaleY = wfLayout.scaleY ?? wfLayout.scale;
+  const animMode = wfLayout.animationMode ?? 'spectrum';
+  const isTimeMode = animMode === 'recorder' || animMode === 'timeline';
   const spanW = w * 0.84 * wfScaleX;
   const wfH = h * wfScaleY;
   const xStart = -spanW / 2;
   const xEnd = spanW / 2;
+
+  const rawSpec = specCol;
+  const sampleModeSpec = (u: number, symmetric = false) =>
+    isTimeMode ? sampleSpec(rawSpec, u) : sampleMusicalSpec(rawSpec, u, symmetric);
+
+  const buildModeProfile = (count: number, opts?: SymmetricProfileOptions) =>
+    isTimeMode
+      ? buildLinearTimeProfile(rawSpec, count, opts)
+      : buildSymmetricSmoothProfile(rawSpec, count, opts);
 
   const makeSpanGrad = (alpha = 1) => {
     const g = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
@@ -411,8 +468,9 @@ export function renderStudioFrame(
     return g;
   };
 
-  // Symmetric 3-stop horizontal gradient (c2 -> cMid -> c1 -> cMid -> c2) for mirror-balanced styles
+  // Symmetric 3-stop horizontal gradient for spectrum mode; linear span gradient for Recorder/Timeline
   const makeSymGrad = (alpha = 1) => {
+    if (isTimeMode) return makeSpanGrad(alpha);
     const g = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
     g.addColorStop(0, rgbStr(c2, alpha));
     g.addColorStop(0.26, rgbStr(cMid, alpha));
@@ -437,7 +495,7 @@ export function renderStudioFrame(
 
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, false);
+      const val = sampleModeSpec(u, false);
       const col = sampleColor3(c1, cMid, c2, u);
       const sideCol = lerpColor(col, [8, 12, 24], 0.45);
       const topCol = lerpColor(col, [255, 255, 255], 0.62);
@@ -496,7 +554,7 @@ export function renderStudioFrame(
     const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
+      const val = sampleModeSpec(u, true);
       halfHeights[i] = Math.max(
         barW * 0.42,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
@@ -531,7 +589,7 @@ export function renderStudioFrame(
 
     for (let i = 0; i < cols; i++) {
       const u = i / (cols - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
+      const val = sampleModeSpec(u, true);
       const col = sampleColor3(c1, cMid, c2, u);
       const halfH = Math.max(
         dotStepY * 0.5,
@@ -563,7 +621,7 @@ export function renderStudioFrame(
 
     for (let i = 0; i < cols; i++) {
       const u = i / (cols - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
+      const val = sampleModeSpec(u, true);
       const col = sampleColor3(c1, cMid, c2, u);
       const hiCol = lerpColor(col, [255, 255, 255], 0.42);
       const exactCells = Math.max(
@@ -596,7 +654,7 @@ export function renderStudioFrame(
       for (let i = 0; i < pts; i++) {
         const u = i / (pts - 1);
         const x = xStart + u * spanW;
-        const val = sampleMusicalSpec(specCol, u, false);
+        const val = sampleModeSpec(u, false);
         const col = sampleColor3(c1, cMid, c2, u);
         const twist = Math.sin(u * Math.PI * 3.0 + strandPhase);
         const y = twist * Math.pow(val, 1.05) * maxAmp * taperEnvelope(u);
@@ -608,82 +666,140 @@ export function renderStudioFrame(
       }
     }
   } else if (style === 'smooth_osc') {
-    // 6. REDESIGNED: Symmetric Mirror Silk Wave (strictly symmetric L/R & T/B, ultra-smooth, zero jitter)
-    const pts = 81;
-    const maxAmp = wfH * 0.17;
-    const profile = buildSymmetricSmoothProfile(specCol, pts, {
-      bandStart: 0.0,
-      bandSpan: 0.84,
-      gamma: 1.0,
-      smoothPasses: 4,
-      edgeFloor: 0.0,
-    });
+    if (isTimeMode) {
+      // WaveVisual Recorder-style / Timeline oscillating live-envelope ribbon
+      const pts = 240;
+      const maxAmp = wfH * 0.175;
+      const profile = buildModeProfile(pts, {
+        gamma: 0.92,
+        smoothPasses: 2,
+        edgeFloor: 0.08,
+      });
 
-    const topPts: Array<[number, number]> = [];
-    const botPts: Array<[number, number]> = [];
-    const outerTop: Array<[number, number]> = [];
-    const outerBot: Array<[number, number]> = [];
+      const windowSec = 3.0;
+      const carrierHz = 7.5; // ~22.5 clean smooth oscillations across the 3-second tape window
+      const wavePts: Array<[number, number]> = [];
+      for (let i = 0; i < pts; i++) {
+        const u = i / (pts - 1);
+        const x = xStart + u * spanW;
+        // Lock sine wave crests to exact audio timestamp t(u) in Recorder mode so wave glides seamlessly right-to-left
+        const phaseRad =
+          animMode === 'recorder'
+            ? (timeSec - (1 - u) * windowSec) * Math.PI * 2 * carrierHz
+            : u * Math.PI * 2 * (windowSec * carrierHz);
+        const env = Math.max(0.03, profile[i]);
+        const y = Math.sin(phaseRad) * env * maxAmp;
+        wavePts.push([x, y]);
+      }
 
-    for (let i = 0; i < pts; i++) {
-      const u = i / (pts - 1);
-      const x = xStart + u * spanW;
-      const amp = Math.max(2.0 * scaleFactor, profile[i] * maxAmp);
-      topPts.push([x, -amp]);
-      botPts.push([x, amp]);
-      outerTop.push([x, -amp * 1.18]);
-      outerBot.push([x, amp * 1.18]);
+      // Subtle horizontal center baseline
+      oCtx.strokeStyle = makeSpanGrad(0.28);
+      oCtx.lineWidth = Math.max(1.0, 1.4 * scaleFactor);
+      oCtx.beginPath();
+      oCtx.moveTo(xStart, 0);
+      oCtx.lineTo(xEnd, 0);
+      oCtx.stroke();
+
+      // Soft outer glowing halo behind the oscillating ribbon
+      oCtx.lineCap = 'round';
+      oCtx.lineJoin = 'round';
+      oCtx.strokeStyle = makeSpanGrad(0.32);
+      oCtx.lineWidth = Math.max(4.5, 7.2 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, wavePts);
+      oCtx.stroke();
+
+      // Primary vivid oscillating ribbon
+      oCtx.strokeStyle = makeSpanGrad(0.95);
+      oCtx.lineWidth = Math.max(2.0, 3.0 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, wavePts);
+      oCtx.stroke();
+
+      // Crisp luminous core highlight
+      oCtx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+      oCtx.lineWidth = Math.max(1.0, 1.3 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, wavePts);
+      oCtx.stroke();
+    } else {
+      // 6. REDESIGNED: Symmetric Mirror Silk Wave (strictly symmetric L/R & T/B, ultra-smooth, zero jitter)
+      const pts = 81;
+      const maxAmp = wfH * 0.17;
+      const profile = buildModeProfile(pts, {
+        bandStart: 0.0,
+        bandSpan: 0.84,
+        gamma: 1.0,
+        smoothPasses: 4,
+        edgeFloor: 0.0,
+      });
+
+      const topPts: Array<[number, number]> = [];
+      const botPts: Array<[number, number]> = [];
+      const outerTop: Array<[number, number]> = [];
+      const outerBot: Array<[number, number]> = [];
+
+      for (let i = 0; i < pts; i++) {
+        const u = i / (pts - 1);
+        const x = xStart + u * spanW;
+        const amp = Math.max(2.0 * scaleFactor, profile[i] * maxAmp);
+        topPts.push([x, -amp]);
+        botPts.push([x, amp]);
+        outerTop.push([x, -amp * 1.18]);
+        outerBot.push([x, amp * 1.18]);
+      }
+
+      // Translucent mirror silk fill
+      const fillGrad = oCtx.createLinearGradient(0, -maxAmp, 0, maxAmp);
+      fillGrad.addColorStop(0, rgbStr(c1, 0.32));
+      fillGrad.addColorStop(0.5, rgbStr(cMid, 0.12));
+      fillGrad.addColorStop(1, rgbStr(c2, 0.32));
+      oCtx.beginPath();
+      oCtx.moveTo(xStart, 0);
+      drawSmoothCurve(oCtx, topPts);
+      for (let i = botPts.length - 1; i >= 0; i--) {
+        oCtx.lineTo(botPts[i][0], botPts[i][1]);
+      }
+      oCtx.closePath();
+      oCtx.fillStyle = fillGrad;
+      oCtx.fill();
+
+      // Soft twin echo curves
+      oCtx.lineCap = 'round';
+      oCtx.lineJoin = 'round';
+      oCtx.strokeStyle = makeSymGrad(0.32);
+      oCtx.lineWidth = Math.max(1.5, 2.2 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, outerTop);
+      oCtx.stroke();
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, outerBot);
+      oCtx.stroke();
+
+      // Primary smooth symmetric contours
+      oCtx.strokeStyle = makeSymGrad(0.96);
+      oCtx.lineWidth = Math.max(2.4, 3.8 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, topPts);
+      oCtx.stroke();
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, botPts);
+      oCtx.stroke();
+
+      // Luminous white-tinted horizontal symmetry spine
+      const spineGrad = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
+      spineGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+      spineGrad.addColorStop(0.2, rgbStr(cMid, 0.72));
+      spineGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.94)');
+      spineGrad.addColorStop(0.8, rgbStr(cMid, 0.72));
+      spineGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      oCtx.strokeStyle = spineGrad;
+      oCtx.lineWidth = Math.max(1.4, 2.0 * scaleFactor);
+      oCtx.beginPath();
+      oCtx.moveTo(xStart, 0);
+      oCtx.lineTo(xEnd, 0);
+      oCtx.stroke();
     }
-
-    // Translucent mirror silk fill
-    const fillGrad = oCtx.createLinearGradient(0, -maxAmp, 0, maxAmp);
-    fillGrad.addColorStop(0, rgbStr(c1, 0.32));
-    fillGrad.addColorStop(0.5, rgbStr(cMid, 0.12));
-    fillGrad.addColorStop(1, rgbStr(c2, 0.32));
-    oCtx.beginPath();
-    oCtx.moveTo(xStart, 0);
-    drawSmoothCurve(oCtx, topPts);
-    for (let i = botPts.length - 1; i >= 0; i--) {
-      oCtx.lineTo(botPts[i][0], botPts[i][1]);
-    }
-    oCtx.closePath();
-    oCtx.fillStyle = fillGrad;
-    oCtx.fill();
-
-    // Soft twin echo curves
-    oCtx.lineCap = 'round';
-    oCtx.lineJoin = 'round';
-    oCtx.strokeStyle = makeSymGrad(0.32);
-    oCtx.lineWidth = Math.max(1.5, 2.2 * scaleFactor);
-    oCtx.beginPath();
-    drawSmoothCurve(oCtx, outerTop);
-    oCtx.stroke();
-    oCtx.beginPath();
-    drawSmoothCurve(oCtx, outerBot);
-    oCtx.stroke();
-
-    // Primary smooth symmetric contours
-    oCtx.strokeStyle = makeSymGrad(0.96);
-    oCtx.lineWidth = Math.max(2.4, 3.8 * scaleFactor);
-    oCtx.beginPath();
-    drawSmoothCurve(oCtx, topPts);
-    oCtx.stroke();
-    oCtx.beginPath();
-    drawSmoothCurve(oCtx, botPts);
-    oCtx.stroke();
-
-    // Luminous white-tinted horizontal symmetry spine
-    const spineGrad = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
-    spineGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
-    spineGrad.addColorStop(0.2, rgbStr(cMid, 0.72));
-    spineGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.94)');
-    spineGrad.addColorStop(0.8, rgbStr(cMid, 0.72));
-    spineGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    oCtx.strokeStyle = spineGrad;
-    oCtx.lineWidth = Math.max(1.4, 2.0 * scaleFactor);
-    oCtx.beginPath();
-    oCtx.moveTo(xStart, 0);
-    oCtx.lineTo(xEnd, 0);
-    oCtx.stroke();
   } else if (style === 'mirror_needles') {
     // 7. Symmetrical Vertical Needles with Soft Feathered Tips (batched gradient passes)
     const count = 84;
@@ -695,7 +811,7 @@ export function renderStudioFrame(
     const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
+      const val = sampleModeSpec(u, true);
       halfHeights[i] = Math.max(
         2.2 * scaleFactor,
         Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
@@ -736,7 +852,7 @@ export function renderStudioFrame(
     const count = 97;
     const step = spanW / (count - 1);
     const maxHalfH = wfH * 0.18;
-    const profile = buildSymmetricSmoothProfile(specCol, count, {
+    const profile = buildModeProfile(count, {
       bandStart: 0.0,
       bandSpan: 0.85,
       gamma: 0.98,
@@ -793,7 +909,7 @@ export function renderStudioFrame(
     const barW = Math.max(5.0 * scaleFactor, step * 0.56);
     const maxHalfH = wfH * 0.175;
     const centerGap = Math.max(3.5 * scaleFactor, barW * 0.45);
-    const profile = buildSymmetricSmoothProfile(specCol, count, {
+    const profile = buildModeProfile(count, {
       bandStart: 0.0,
       bandSpan: 0.86,
       gamma: 1.02,
@@ -854,7 +970,7 @@ export function renderStudioFrame(
     // 10. REDESIGNED: Symmetric Zen Calligraphic Brush Wing (smooth tapered symmetric silhouette)
     const pts = 89;
     const maxHalfH = wfH * 0.165;
-    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+    const profile = buildModeProfile(pts, {
       bandStart: 0.0,
       bandSpan: 0.88,
       gamma: 0.96,
@@ -934,7 +1050,7 @@ export function renderStudioFrame(
     oCtx.lineJoin = 'round';
 
     for (const lyr of layers) {
-      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      const profile = buildModeProfile(pts, {
         bandStart: lyr.bandStart,
         bandSpan: lyr.bandSpan,
         gamma: 1.0,
@@ -979,7 +1095,7 @@ export function renderStudioFrame(
     const bokehCount = 20;
     for (let b = 0; b < bokehCount; b++) {
       const bu = (b + 0.5) / bokehCount;
-      const bVal = sampleMusicalSpec(specCol, bu, true);
+      const bVal = sampleModeSpec(bu, true);
       const bx = xStart + bu * spanW;
       const by = Math.sin(b * 2.3) * maxAmp * 0.45;
       const br = (11 + (b % 4) * 7.0) * scaleFactor * (0.8 + bVal * 0.45);
@@ -1010,7 +1126,7 @@ export function renderStudioFrame(
     for (let i = 0; i < pts; i++) {
       const u = i / (pts - 1);
       const x = xStart + u * spanW;
-      const val = sampleMusicalSpec(specCol, u, true);
+      const val = sampleModeSpec(u, true);
       // Stationary alternating harmonic carrier (NO framePhase!) so peaks only move when the music hits
       const carrier = Math.sin(i * 1.55) * 0.75 + Math.cos(i * 0.78) * 0.25;
       const y = carrier * Math.pow(val, 1.08) * maxAmp * taperEnvelope(u);
@@ -1054,7 +1170,7 @@ export function renderStudioFrame(
     for (let s = 0; s < sparkCount; s++) {
       const su = (s + 0.3) / sparkCount;
       const sx = xStart + su * spanW;
-      const sVal = sampleMusicalSpec(specCol, su, true);
+      const sVal = sampleModeSpec(su, true);
       const sy = Math.sin(s * 3.7) * maxAmp * (0.06 + sVal * 0.55) * taperEnvelope(su);
       const sr = Math.max(1.2, (1.2 + sVal * 2.2) * scaleFactor);
       const sCol = sampleColor3(c1, cMid, c2, su);
@@ -1081,7 +1197,7 @@ export function renderStudioFrame(
 
     for (let i = 0; i < cols; i++) {
       const u = i / (cols - 1);
-      const val = sampleMusicalSpec(specCol, u, false);
+      const val = sampleModeSpec(u, false);
       const exactRows = Math.max(
         0.5,
         Math.min(maxHalfRows, Math.pow(val, 1.08) * maxHalfRows * taperEnvelope(u))
@@ -1118,7 +1234,7 @@ export function renderStudioFrame(
     oCtx.lineJoin = 'round';
 
     for (const r of ribbons) {
-      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      const profile = buildModeProfile(pts, {
         bandStart: r.bandStart,
         bandSpan: r.bandSpan,
         gamma: 1.0,
@@ -1162,7 +1278,7 @@ export function renderStudioFrame(
 
     for (let i = 0; i < count; i++) {
       const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
+      const val = sampleModeSpec(u, true);
       const col = sampleColor3(c1, cMid, c2, u);
       const barH = Math.max(
         4 * scaleFactor,
@@ -1203,7 +1319,7 @@ export function renderStudioFrame(
     const pts = 89;
     const maxAmp = wfH * 0.165;
     const railGap = Math.max(2.5 * scaleFactor, 3.5 * scaleFactor);
-    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+    const profile = buildModeProfile(pts, {
       bandStart: 0.0,
       bandSpan: 0.86,
       gamma: 0.98,
@@ -1291,7 +1407,7 @@ export function renderStudioFrame(
     const barW = Math.max(5.5 * scaleFactor, step * 0.56);
     const maxBarH = wfH * 0.18;
     const baselineY = maxBarH * 0.16;
-    const profile = buildSymmetricSmoothProfile(specCol, count, {
+    const profile = buildModeProfile(count, {
       bandStart: 0.0,
       bandSpan: 0.86,
       gamma: 1.0,
@@ -1380,7 +1496,7 @@ export function renderStudioFrame(
     oCtx.lineJoin = 'round';
 
     for (const shell of shells) {
-      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      const profile = buildModeProfile(pts, {
         bandStart: shell.bandStart,
         bandSpan: shell.bandSpan,
         gamma: 0.94,
@@ -1435,7 +1551,7 @@ export function renderStudioFrame(
     // 19. REDESIGNED: Symmetric Sub-Bass Cathedral Horizon (calm symmetric dome + serene lake shimmer)
     const pts = 93;
     const maxAmp = wfH * 0.185;
-    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+    const profile = buildModeProfile(pts, {
       bandStart: 0.0,
       bandSpan: 0.82,
       gamma: 0.96,
@@ -1538,7 +1654,7 @@ export function renderStudioFrame(
 
     for (let sIdx = 0; sIdx < strands.length; sIdx++) {
       const sCfg = strands[sIdx];
-      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      const profile = buildModeProfile(pts, {
         bandStart: sCfg.bandStart,
         bandSpan: sCfg.bandSpan,
         gamma: 0.96,
@@ -1594,6 +1710,33 @@ export function renderStudioFrame(
         oCtx.fill();
       }
     }
+  }
+
+  if (animMode === 'timeline') {
+    // Dim unplayed right portion smoothly and draw a luminous playhead marker at playbackProgress
+    const clampedProg = Math.min(1, Math.max(0, playbackProgress));
+    const playheadX = xStart + clampedProg * spanW;
+    const maskPadY = Math.max(wfH * 0.45, h * 0.5);
+    oCtx.save();
+    oCtx.globalCompositeOperation = 'destination-out';
+    oCtx.fillStyle = 'rgba(0, 0, 0, 0.68)';
+    oCtx.fillRect(playheadX, -maskPadY, xEnd - playheadX + w * 0.2, maskPadY * 2);
+    oCtx.restore();
+
+    const headH = Math.max(24 * scaleFactor, wfH * 0.16);
+    oCtx.save();
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    oCtx.lineWidth = Math.max(1.8, 2.6 * scaleFactor);
+    oCtx.lineCap = 'round';
+    oCtx.beginPath();
+    oCtx.moveTo(playheadX, -headH);
+    oCtx.lineTo(playheadX, headH);
+    oCtx.stroke();
+    oCtx.fillStyle = '#FFFFFF';
+    oCtx.beginPath();
+    oCtx.arc(playheadX, 0, Math.max(3.2, 4.6 * scaleFactor), 0, Math.PI * 2);
+    oCtx.fill();
+    oCtx.restore();
   }
 
   oCtx.restore();

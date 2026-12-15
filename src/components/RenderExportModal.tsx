@@ -516,11 +516,17 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
       if (!renderCtx) throw new Error('สร้าง Canvas สำหรับเรนเดอร์ไม่สำเร็จ');
 
       const specCol = new Float32Array(64);
+      const animMode = waveformLayout.animationMode ?? 'spectrum';
       const renderFrameAt = (sec: number) => {
         const songPos = clampedStartTime + sec;
         const audioSec =
           songPos <= dsp.durationSec ? songPos : songPos % (dsp.durationSec || 16);
-        const { bassVal, onsetFlux, exactFrame } = sampleDspAtTime(dsp, audioSec, specCol);
+        const { bassVal, onsetFlux, exactFrame, progress } = sampleDspAtTime(
+          dsp,
+          audioSec,
+          specCol,
+          animMode
+        );
         renderStudioFrame(
           renderCtx,
           surface,
@@ -533,7 +539,9 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
           waveformLayout,
           onsetFlux,
           colorMix,
-          showWaveform
+          showWaveform,
+          progress,
+          audioSec
         );
       };
       const drawFrameAt = (sec: number): void | Promise<void> => {
@@ -888,6 +896,16 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
             <span>ขนาด: {outW}×{outH} px</span>
             <span>FPS: {renderFps}</span>
             <span>คลื่น: {showWaveform ? style : 'ไม่ใส่ (ปิด)'}</span>
+            {showWaveform && (
+              <span>
+                เคลื่อนไหว:{' '}
+                {(waveformLayout.animationMode ?? 'spectrum') === 'recorder'
+                  ? 'Recorder-style'
+                  : (waveformLayout.animationMode ?? 'spectrum') === 'timeline'
+                    ? 'Timeline'
+                    : 'Spectrum'}
+              </span>
+            )}
             {showWaveform && (
               <span>
                 กว้าง×สูง: {Math.round((waveformLayout.scaleX ?? waveformLayout.scale) * 100)}%×

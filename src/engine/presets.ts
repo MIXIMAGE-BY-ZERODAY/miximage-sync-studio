@@ -44,6 +44,33 @@ export type FpsOption = 30 | 60;
 export type MediaInputType = 'image' | 'video';
 export type VideoLoopMode = 'repeat' | 'pingpong';
 export type VideoAudioMode = 'mute' | 'extract';
+export type WaveformAnimationMode = 'spectrum' | 'timeline' | 'recorder';
+
+export const WAVEFORM_ANIMATION_MODES: Array<{
+  key: WaveformAnimationMode;
+  label: string;
+  enLabel: string;
+  description: string;
+}> = [
+  {
+    key: 'spectrum',
+    label: 'สเปกตรัม',
+    enLabel: 'Spectrum',
+    description: 'คลื่นขยับตามย่านความถี่เสียง',
+  },
+  {
+    key: 'timeline',
+    label: 'ไทม์ไลน์เพลง',
+    enLabel: 'Timeline',
+    description: 'แสดงคลื่นเต็มเพลง แสงวิ่งตามเวลา',
+  },
+  {
+    key: 'recorder',
+    label: 'สไตล์เครื่องอัดเสียง',
+    enLabel: 'Recorder-style',
+    description: 'คลื่นไหลเลื่อนสดตามความดังเสียง',
+  },
+];
 
 export interface WaveformLayoutConfig {
   posX: number; // normalized 0.10 .. 0.90 (0.50 = center)
@@ -52,6 +79,7 @@ export interface WaveformLayoutConfig {
   scaleX?: number; // independent width multiplier 0.30 .. 2.00 (1.00 = default)
   scaleY?: number; // independent height multiplier 0.30 .. 2.50 (1.00 = default)
   opacity: number; // 0.00 .. 1.00 (1.00 = opaque)
+  animationMode?: WaveformAnimationMode; // 'spectrum' | 'timeline' | 'recorder'
 }
 
 export function getDefaultWaveformLayout(_style?: WaveformStyle): WaveformLayoutConfig {
@@ -62,6 +90,7 @@ export function getDefaultWaveformLayout(_style?: WaveformStyle): WaveformLayout
     scaleX: 1.0,
     scaleY: 1.0,
     opacity: 1.0,
+    animationMode: 'spectrum',
   };
 }
 
@@ -71,6 +100,10 @@ export function clampWaveformLayout(config: WaveformLayoutConfig): WaveformLayou
   const rawScaleY = config.scaleY ?? clampedScale;
   const clampedScaleX = Math.min(2.0, Math.max(0.3, Number(rawScaleX.toFixed(2))));
   const clampedScaleY = Math.min(2.5, Math.max(0.3, Number(rawScaleY.toFixed(2))));
+  const validMode: WaveformAnimationMode =
+    config.animationMode === 'timeline' || config.animationMode === 'recorder'
+      ? config.animationMode
+      : 'spectrum';
   return {
     posX: Math.min(0.9, Math.max(0.1, Number(config.posX.toFixed(3)))),
     posY: Math.min(0.9, Math.max(0.1, Number(config.posY.toFixed(3)))),
@@ -78,6 +111,7 @@ export function clampWaveformLayout(config: WaveformLayoutConfig): WaveformLayou
     scaleX: clampedScaleX,
     scaleY: clampedScaleY,
     opacity: Math.min(1.0, Math.max(0.0, Number(config.opacity.toFixed(2)))),
+    animationMode: validMode,
   };
 }
 

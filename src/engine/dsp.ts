@@ -1,6 +1,9 @@
+import type { WaveformAnimationMode } from './presets';
+
 export interface DspAnalysisResult {
   bassEnv: Float32Array;
   bassOnsetFlux: Float32Array;
+  ampEnv: Float32Array; // full-band RMS loudness envelope per frame (0..1) for Recorder-style & Timeline
   melSpec: Float32Array[]; // length = nBars (64), each Float32Array length = totalFrames
   totalFrames: number;
   fps: number;
@@ -198,6 +201,7 @@ export function analyzeAudioSamples(
 
   const melFilters = buildMelFilterbank(sampleRate, nFft, nBars, 30, 12000);
   const bassRaw = new Float32Array(totalFrames);
+  const ampRaw = new Float32Array(totalFrames);
   const melPower: Float32Array[] = Array.from({ length: nBars }, () => new Float32Array(totalFrames));
 
   const re = new Float64Array(nFft);
@@ -206,18 +210,24 @@ export function analyzeAudioSamples(
   const power = new Float64Array(nBins);
 
   let maxBassRaw = 0;
+  let maxAmpRaw = 1e-8;
   let maxMelPower = 1e-10;
 
   for (let f = 0; f < totalFrames; f++) {
     const center = Math.round((f / fps) * sampleRate);
     const start = center - nFft / 2;
 
+    let sumSq = 0;
     for (let i = 0; i < nFft; i++) {
       const sampleIdx = start + i;
       const s = sampleIdx >= 0 && sampleIdx < samples.length ? samples[sampleIdx] : 0;
+      sumSq += s * s;
       re[i] = s * hann[i];
       im[i] = 0;
     }
+    const rms = Math.sqrt(sumSq / nFft);
+    ampRaw[f] = rms;
+    if (rms > maxAmpRaw) maxAmpRaw = rms;
 
     fftRadix2(re, im);
 
@@ -359,9 +369,31 @@ export function analyzeAudioSamples(
     }
   }
 
+  // Normalize full-band RMS amplitude envelope for Recorder-style & Timeline animation modes
+  const ampFpsScale = 30.0 / Math.max(15, fps);
+  const ampAttack = 1.0 - Math.pow(1.0 - 0.78, ampFpsScale);
+  const ampRelease = 1.0 - Math.pow(1.0 - 0.26, ampFpsScale);
+  const ampEnvRaw = new Float32Array(totalFrames);
+  let ampPrev = 0;
+  for (let f = 0; f < totalFrames; f++) {
+    const norm = Math.min(1.0, Math.max(0.0, ampRaw[f] / maxAmpRaw));
+    // Gentle musical compression so quiet vocals stay expressive while drops hit strong peaks
+    const shaped = Math.pow(norm, 0.72);
+    if (f === 0) {
+      ampPrev = shaped;
+    } else if (shaped > ampPrev) {
+      ampPrev = ampAttack * shaped + (1.0 - ampAttack) * ampPrev;
+    } else {
+      ampPrev = ampRelease * shaped + (1.0 - ampRelease) * ampPrev;
+    }
+    ampEnvRaw[f] = ampPrev;
+  }
+  const ampEnv = gaussianFilter1dRow(ampEnvRaw, 0.75 / ampFpsScale);
+
   return {
     bassEnv,
     bassOnsetFlux,
+    ampEnv,
     melSpec,
     totalFrames,
     fps,
@@ -370,14 +402,31 @@ export function analyzeAudioSamples(
   };
 }
 
+function sampleFloatArrayLinear(arr: Float32Array, exactIndex: number): number {
+  const n = arr.length;
+  if (n === 0) return 0;
+  if (exactIndex < 0) return 0;
+  const clamped = Math.min(n - 1, exactIndex);
+  const i0 = Math.floor(clamped);
+  const i1 = Math.min(n - 1, i0 + 1);
+  const frac = clamped - i0;
+  const smoothFrac = frac * frac * (3 - 2 * frac);
+  return (arr[i0] ?? 0) * (1 - smoothFrac) + (arr[i1] ?? 0) * smoothFrac;
+}
+
 /**
- * Samples interpolated DSP values (bassEnv, bassOnsetFlux, and 64-band melSpec) at exact time `timeSec`.
+ * Samples interpolated DSP values (bassEnv, bassOnsetFlux, and 64-band spec/envelope) at exact time `timeSec`.
+ * Supports 3 animation modes:
+ * - 'spectrum': 64-band Mel frequency spectrum at `timeSec`
+ * - 'recorder': Live scrolling 3.0-second audio loudness envelope flowing right-to-left
+ * - 'timeline': Full-song waveform envelope overview with normalized playback progress (0..1)
  */
 export function sampleDspAtTime(
   dsp: DspAnalysisResult,
   timeSec: number,
-  specOut: Float32Array
-): { bassVal: number; onsetFlux: number; exactFrame: number } {
+  specOut: Float32Array,
+  animationMode: WaveformAnimationMode = 'spectrum'
+): { bassVal: number; onsetFlux: number; exactFrame: number; progress: number } {
   const exactFrame = Math.min(
     dsp.totalFrames - 1,
     Math.max(0, timeSec * dsp.fps)
@@ -394,14 +443,48 @@ export function sampleDspAtTime(
     (dsp.bassOnsetFlux[f0] ?? 0) * (1 - smoothFrac) +
     (dsp.bassOnsetFlux[f1] ?? 0) * smoothFrac;
 
-  const bands = Math.min(specOut.length, dsp.melSpec.length);
-  for (let band = 0; band < bands; band++) {
-    const v0 = dsp.melSpec[band][f0] ?? 0;
-    const v1 = dsp.melSpec[band][f1] ?? 0;
-    specOut[band] = v0 * (1 - smoothFrac) + v1 * smoothFrac;
+  const progress = Math.min(1, Math.max(0, timeSec / Math.max(0.001, dsp.durationSec)));
+  const bands = specOut.length;
+
+  if (animationMode === 'recorder') {
+    // Rolling 3.0-second live recording window: left = past (t - 3s), right = live now (t)
+    const windowFrames = Math.max(12, dsp.fps * 3.0);
+    const ampArr = dsp.ampEnv;
+    for (let i = 0; i < bands; i++) {
+      const u = bands <= 1 ? 1 : i / (bands - 1);
+      const sampleFrame = exactFrame - (1 - u) * windowFrames;
+      specOut[i] = sampleFrame < 0 ? 0 : sampleFloatArrayLinear(ampArr, sampleFrame);
+    }
+  } else if (animationMode === 'timeline') {
+    // Full-track overview envelope across 0..1 with local peak-weighted averaging per bucket
+    const ampArr = dsp.ampEnv;
+    const total = ampArr.length;
+    const bucketSize = Math.max(1, total / Math.max(1, bands));
+    for (let i = 0; i < bands; i++) {
+      const startIdx = Math.floor(i * bucketSize);
+      const endIdx = Math.min(total, Math.max(startIdx + 1, Math.ceil((i + 1) * bucketSize)));
+      let sum = 0;
+      let peak = 0;
+      let cnt = 0;
+      for (let k = startIdx; k < endIdx; k++) {
+        const v = ampArr[k] ?? 0;
+        sum += v;
+        if (v > peak) peak = v;
+        cnt++;
+      }
+      const mean = cnt > 0 ? sum / cnt : 0;
+      specOut[i] = Math.min(1, mean * 0.55 + peak * 0.45);
+    }
+  } else {
+    const melBands = Math.min(bands, dsp.melSpec.length);
+    for (let band = 0; band < melBands; band++) {
+      const v0 = dsp.melSpec[band][f0] ?? 0;
+      const v1 = dsp.melSpec[band][f1] ?? 0;
+      specOut[band] = v0 * (1 - smoothFrac) + v1 * smoothFrac;
+    }
   }
 
-  return { bassVal, onsetFlux, exactFrame };
+  return { bassVal, onsetFlux, exactFrame, progress };
 }
 
 /**
