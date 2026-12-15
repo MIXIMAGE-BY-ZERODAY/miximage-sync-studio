@@ -240,6 +240,8 @@ export const StudioStage: React.FC<StudioStageProps> = ({
               data-pos-x={waveformLayout.posX.toFixed(2)}
               data-pos-y={waveformLayout.posY.toFixed(2)}
               data-scale={waveformLayout.scale.toFixed(2)}
+              data-scale-x={(waveformLayout.scaleX ?? waveformLayout.scale).toFixed(2)}
+              data-scale-y={(waveformLayout.scaleY ?? waveformLayout.scale).toFixed(2)}
               data-opacity={waveformLayout.opacity.toFixed(2)}
               data-playing={isPlaying ? 'true' : 'false'}
               onPointerDown={handlePointerDown}
@@ -263,9 +265,13 @@ export const StudioStage: React.FC<StudioStageProps> = ({
           </div>
         ) : (
           <p className="text-[11px] text-engraved-sub font-medium shrink-0">
-            ลากเมาส์หรือนิ้วบนภาพพรีวิวเพื่อย้ายตำแหน่งคลื่นเสียงได้ทันที · ขนาด{' '}
+            ลากเมาส์หรือนิ้วบนภาพพรีวิวเพื่อย้ายตำแหน่งคลื่นเสียงได้ทันที · กว้าง{' '}
             <span className="font-mono tabular-nums font-semibold text-engraved">
-              {waveformLayout.scale.toFixed(2)}x
+              {Math.round((waveformLayout.scaleX ?? waveformLayout.scale) * 100)}%
+            </span>{' '}
+            × สูง{' '}
+            <span className="font-mono tabular-nums font-semibold text-engraved">
+              {Math.round((waveformLayout.scaleY ?? waveformLayout.scale) * 100)}%
             </span>{' '}
             · โปร่งใส{' '}
             <span className="font-mono tabular-nums font-semibold text-engraved">

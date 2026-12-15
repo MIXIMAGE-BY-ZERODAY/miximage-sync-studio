@@ -48,7 +48,9 @@ export type VideoAudioMode = 'mute' | 'extract';
 export interface WaveformLayoutConfig {
   posX: number; // normalized 0.10 .. 0.90 (0.50 = center)
   posY: number; // normalized 0.10 .. 0.90
-  scale: number; // 0.40 .. 2.00 (1.00 = default)
+  scale: number; // legacy uniform fallback 0.40 .. 2.00 (1.00 = default)
+  scaleX?: number; // independent width multiplier 0.30 .. 2.00 (1.00 = default)
+  scaleY?: number; // independent height multiplier 0.30 .. 2.50 (1.00 = default)
   opacity: number; // 0.00 .. 1.00 (1.00 = opaque)
 }
 
@@ -57,15 +59,24 @@ export function getDefaultWaveformLayout(_style?: WaveformStyle): WaveformLayout
     posX: 0.5,
     posY: 0.82,
     scale: 1.0,
+    scaleX: 1.0,
+    scaleY: 1.0,
     opacity: 1.0,
   };
 }
 
 export function clampWaveformLayout(config: WaveformLayoutConfig): WaveformLayoutConfig {
+  const clampedScale = Math.min(2.0, Math.max(0.4, Number(config.scale.toFixed(2))));
+  const rawScaleX = config.scaleX ?? clampedScale;
+  const rawScaleY = config.scaleY ?? clampedScale;
+  const clampedScaleX = Math.min(2.0, Math.max(0.3, Number(rawScaleX.toFixed(2))));
+  const clampedScaleY = Math.min(2.5, Math.max(0.3, Number(rawScaleY.toFixed(2))));
   return {
     posX: Math.min(0.9, Math.max(0.1, Number(config.posX.toFixed(3)))),
     posY: Math.min(0.9, Math.max(0.1, Number(config.posY.toFixed(3)))),
-    scale: Math.min(2.0, Math.max(0.4, Number(config.scale.toFixed(2)))),
+    scale: clampedScale,
+    scaleX: clampedScaleX,
+    scaleY: clampedScaleY,
     opacity: Math.min(1.0, Math.max(0.0, Number(config.opacity.toFixed(2)))),
   };
 }
@@ -385,7 +396,7 @@ export const WAVEFORM_STYLES: Array<{
   {
     key: 'smooth_osc',
     label: 'เส้นคลื่นนุ่ม',
-    description: 'เส้นโค้งความถี่ไหลลื่นต่อเนื่อง',
+    description: 'คลื่นซิลค์สมมาตรบน-ล่างและซ้าย-ขวา เสถียรสมูทพร้อมแกนแสงกลางนุ่มนวล',
   },
   {
     key: 'mirror_needles',
@@ -395,22 +406,22 @@ export const WAVEFORM_STYLES: Array<{
   {
     key: 'silk_aura',
     label: 'ม่านแสงซิลค์',
-    description: 'ม่านเส้นแสงฟุ้งนุ่มนวลไล่ขอบโปร่งแสง',
+    description: 'ม่านเส้นแสงซิลค์สมมาตรแน่นละเอียด ลื่นไหลไร้รอยหยักและขอบโปร่งฟุ้ง',
   },
   {
     key: 'prism_peaks',
     label: 'แคปซูลไล่แสง',
-    description: 'แท่งแคปซูลปลายมนเรียงชิดไล่แสงสว่างจากแกนกลางสู่ปลายคลื่น',
+    description: 'แคปซูลปริซึมสมมาตรบน-ล่างแยกแกนกลางพร้อมเม็ดแสงยอดคมชัดเสถียร',
   },
   {
     key: 'brush_spectrum',
     label: 'พู่กันความถี่',
-    description: 'แถบความถี่ลายพู่กันละเอียดไล่ปลายเรียว',
+    description: 'ปีกคลื่นลายพู่กันสมมาตรบน-ล่างโค้งเรียวเนียนตาและเสถียรทุกจังหวะ',
   },
   {
     key: 'harmonic_waves',
     label: 'คลื่นฮาร์มอนิก',
-    description: 'ริบบิ้นฮาร์มอนิกซ้อนหลายชั้นพร้อมขอบเรืองแสง',
+    description: 'กลีบคลื่นฮาร์มอนิก 3 ย่านความถี่ซ้อนสมมาตรโปร่งแสงไร้การแกว่งหลอก',
   },
   {
     key: 'dot_mountains',
@@ -425,7 +436,7 @@ export const WAVEFORM_STYLES: Array<{
   {
     key: 'triple_sine',
     label: 'ริบบิ้น 3 เส้น',
-    description: 'เส้นคลื่นไซน์ 3 สายสลับเฟสพริ้วไหว',
+    description: 'ริบบิ้นคลื่นฮาร์มอนิกถักเปีย 3 สายสมมาตรซ้าย-ขวาและบน-ล่างอย่างนิ่งเนียน',
   },
   {
     key: 'seismic_line',
@@ -436,31 +447,31 @@ export const WAVEFORM_STYLES: Array<{
   {
     key: 'dj_dual_deck',
     label: 'DJ คลื่นคู่สเตอริโอ',
-    description: 'คลื่นเสียงสไตล์เด็ค DJ คู่บน-ล่าง เคลื่อนไหวสมูทลื่นไหลแบบมิกเซอร์',
+    description: 'คลื่นเด็ค DJ คู่สมมาตรซ้าย-ขวาและบน-ล่าง พร้อมเส้นรางคิวกลางเรืองแสงนิ่งคม',
     isDjSmooth: true,
   },
   {
     key: 'dj_club_eq',
     label: 'DJ อีควอคลับนุ่ม',
-    description: 'แท่งอีควอไลเซอร์ปลายมนพร้อมจุดแสงยอดลอยนุ่มนวลสไตล์บูธ DJ',
+    description: 'อีควอไลเซอร์คลับสมมาตรบน-ล่างปลายมน พร้อมจุดแสงยอดลอยเสถียรสไตล์บูธ DJ',
     isDjSmooth: true,
   },
   {
     key: 'dj_liquid_plasma',
     label: 'DJ พลาสมาไหลลื่น',
-    description: 'ม่านคลื่นพลาสมา 3 ชั้นซ้อนสมมาตร เคลื่อนไหวพลิ้วไหวไร้รอยหยัก',
+    description: 'ม่านคลื่นพลาสมา 3 ชั้นซ้อนสมมาตรโค้งเนียนพิเศษ ลื่นไหลไร้มุมหยัก',
     isDjSmooth: true,
   },
   {
     key: 'dj_pulse_horizon',
     label: 'DJ ขอบฟ้าซับเบส',
-    description: 'เส้นแสงขอบฟ้าซับเบสพองตัวนุ่มนวลพร้อมเงาสะท้อนน้ำเรืองแสง',
+    description: 'ภูเขาแสงซับเบสสมมาตรเหนือเส้นขอบฟ้าพร้อมเงาสะท้อนผิวน้ำเรียบเนียน',
     isDjSmooth: true,
   },
   {
     key: 'dj_vinyl_arc',
     label: 'DJ ริบบิ้นโค้งนุ่ม',
-    description: 'ริบบิ้นเสียงสเตอริโอพาดโค้งนุ่มนวลพร้อมเม็ดแสงนำจังหวะ',
+    description: 'ซุ้มริบบิ้นโค้ง 3 ชั้นสมมาตรซ้าย-ขวาพร้อมเม็ดแสงนำจังหวะเรียงคู่สมดุล',
     isDjSmooth: true,
   },
 ];

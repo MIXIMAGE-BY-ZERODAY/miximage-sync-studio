@@ -250,6 +250,81 @@ function taperEnvelope(u: number): number {
   return Math.pow(s, 0.55) * 0.58 + 0.42;
 }
 
+export interface SymmetricProfileOptions {
+  bandStart?: number;
+  bandSpan?: number;
+  gamma?: number;
+  smoothPasses?: number;
+  edgeFloor?: number;
+  curvePower?: number;
+}
+
+/**
+ * Samples a strictly left-right symmetric (profile[i] === profile[count - 1 - i]),
+ * spatially smoothed envelope from the 64-band Mel spectrum.
+ * - Zero artificial scrolling/phase wobble (moves strictly with real audio energy)
+ * - 5-tap Gaussian Mel-band kernel + symmetric 1-2-1 binomial smoothing eliminates spikes
+ * - Smooth cosine bell window tapers both ends cleanly
+ */
+export function buildSymmetricSmoothProfile(
+  specCol: Float32Array | number[],
+  count: number,
+  options: SymmetricProfileOptions = {}
+): Float32Array {
+  const {
+    bandStart = 0.0,
+    bandSpan = 0.86,
+    gamma = 1.0,
+    smoothPasses = 3,
+    edgeFloor = 0.0,
+    curvePower = 0.9,
+  } = options;
+
+  const out = new Float32Array(count);
+  if (count <= 0) return out;
+  const half = Math.ceil(count / 2);
+
+  // 1. Sample only center -> outer edge with 5-tap Mel-band Gaussian smoothing
+  const halfVals = new Float32Array(half);
+  for (let k = 0; k < half; k++) {
+    const d = half <= 1 ? 0 : k / (half - 1);
+    const bandPos = Math.min(0.95, bandStart + Math.pow(d, curvePower) * bandSpan);
+    const s =
+      sampleSpec(specCol, Math.max(0, bandPos - 0.05)) * 0.12 +
+      sampleSpec(specCol, Math.max(0, bandPos - 0.025)) * 0.22 +
+      sampleSpec(specCol, bandPos) * 0.32 +
+      sampleSpec(specCol, Math.min(0.98, bandPos + 0.025)) * 0.22 +
+      sampleSpec(specCol, Math.min(0.98, bandPos + 0.05)) * 0.12;
+
+    const edgeWindow = edgeFloor + (1 - edgeFloor) * Math.pow(Math.cos(d * Math.PI * 0.5), 0.72);
+    halfVals[k] = Math.pow(Math.max(0, s), gamma) * edgeWindow;
+  }
+
+  // 2. Mirror with exact floating-point symmetry around center
+  for (let i = 0; i < half; i++) {
+    const distFromCenter = half - 1 - i;
+    const val = halfVals[distFromCenter];
+    out[i] = val;
+    out[count - 1 - i] = val;
+  }
+
+  // 3. Symmetric 1-2-1 binomial spatial smoothing passes (preserving exact mirror equality)
+  const tmp = new Float32Array(count);
+  for (let p = 0; p < smoothPasses; p++) {
+    for (let i = 0; i < half; i++) {
+      const v =
+        i === 0
+          ? out[0] * 0.75 + out[Math.min(1, count - 1)] * 0.25
+          : out[i - 1] * 0.25 + out[i] * 0.5 + out[i + 1] * 0.25;
+      tmp[i] = v;
+      tmp[count - 1 - i] = v;
+    }
+    out.set(tmp);
+  }
+
+  return out;
+}
+
 /**
  * Renders a single frame onto `targetCtx`:
  * 1) Background Artwork = Bass-Sync Physics (20Hz-150Hz Sub-bass & Kick Onset Zoom/Shake/Flash)
@@ -263,7 +338,7 @@ export function renderStudioFrame(
   style: WaveformStyle,
   themeKey: ColorThemeKey,
   intensityMult: number,
-  framePhase = 0,
+  _framePhase = 0,
   layout?: WaveformLayoutConfig,
   onsetFlux?: number,
   customColors?: WaveformColorMix,
@@ -321,7 +396,10 @@ export function renderStudioFrame(
   oCtx.clearRect(0, 0, w, h);
   const anchorX = w * wfLayout.posX;
   const anchorY = h * wfLayout.posY;
-  const spanW = w * 0.84;
+  const wfScaleX = wfLayout.scaleX ?? wfLayout.scale;
+  const wfScaleY = wfLayout.scaleY ?? wfLayout.scale;
+  const spanW = w * 0.84 * wfScaleX;
+  const wfH = h * wfScaleY;
   const xStart = -spanW / 2;
   const xEnd = spanW / 2;
 
@@ -333,9 +411,19 @@ export function renderStudioFrame(
     return g;
   };
 
+  // Symmetric 3-stop horizontal gradient (c2 -> cMid -> c1 -> cMid -> c2) for mirror-balanced styles
+  const makeSymGrad = (alpha = 1) => {
+    const g = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
+    g.addColorStop(0, rgbStr(c2, alpha));
+    g.addColorStop(0.26, rgbStr(cMid, alpha));
+    g.addColorStop(0.5, rgbStr(c1, alpha));
+    g.addColorStop(0.74, rgbStr(cMid, alpha));
+    g.addColorStop(1, rgbStr(c2, alpha));
+    return g;
+  };
+
   oCtx.save();
   oCtx.translate(anchorX, anchorY);
-  oCtx.scale(wfLayout.scale, wfLayout.scale);
 
   if (style === 'bars_3d') {
     // 1. 3D Isometric Extruded Equalizer Bars (True linear pitch spectrum Low -> Mid -> High)
@@ -344,7 +432,7 @@ export function renderStudioFrame(
     const barW = Math.max(4, step * 0.54);
     const depthX = Math.max(2.5, barW * 0.36);
     const depthY = Math.max(2.0, barW * 0.26);
-    const maxBarH = h * 0.18;
+    const maxBarH = wfH * 0.18;
     const baseLineY = maxBarH * 0.15;
 
     for (let i = 0; i < count; i++) {
@@ -401,7 +489,7 @@ export function renderStudioFrame(
     const count = 31;
     const step = spanW / count;
     const barW = Math.max(5 * scaleFactor, step * 0.44);
-    const maxHalfH = h * 0.175;
+    const maxHalfH = wfH * 0.175;
     oCtx.lineCap = 'round';
     oCtx.lineWidth = barW;
 
@@ -438,7 +526,7 @@ export function renderStudioFrame(
     // 3. Symmetrical Halftone Dot Columns
     const cols = 54;
     const stepX = spanW / cols;
-    const maxHalfH = h * 0.155;
+    const maxHalfH = wfH * 0.155;
     const dotStepY = Math.max(4.5, 6.5 * scaleFactor);
 
     for (let i = 0; i < cols; i++) {
@@ -469,7 +557,7 @@ export function renderStudioFrame(
     const cols = 48;
     const stepX = spanW / cols;
     const cellW = Math.max(3, stepX * 0.62);
-    const cellH = Math.max(3, cellW * 0.72);
+    const cellH = Math.max(2.4, cellW * 0.72 * wfScaleY);
     const gapY = Math.max(1.5, cellH * 0.32);
     const maxHalfCells = 8;
 
@@ -500,7 +588,7 @@ export function renderStudioFrame(
     // 5. 3D Twisted Dotted Mesh Ribbon (Pure audio-synced amplitude without fake fast phase spin)
     const strands = 10;
     const pts = 84;
-    const maxAmp = h * 0.15;
+    const maxAmp = wfH * 0.15;
 
     for (let s = 0; s < strands; s++) {
       const sFrac = s / (strands - 1);
@@ -520,38 +608,87 @@ export function renderStudioFrame(
       }
     }
   } else if (style === 'smooth_osc') {
-    // 6. Smooth Continuous Organic Bezier Wave (Phase-locked to pitch spectrum, no fake scrolling)
-    const pts = 64;
-    const maxAmp = h * 0.16;
+    // 6. REDESIGNED: Symmetric Mirror Silk Wave (strictly symmetric L/R & T/B, ultra-smooth, zero jitter)
+    const pts = 81;
+    const maxAmp = wfH * 0.17;
+    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      bandStart: 0.0,
+      bandSpan: 0.84,
+      gamma: 1.0,
+      smoothPasses: 4,
+      edgeFloor: 0.0,
+    });
 
-    const layers = [
-      { sign: -0.68, alpha: 0.45, lw: 6.2 },
-      { sign: 1.0, alpha: 0.95, lw: 4.0 },
-    ];
+    const topPts: Array<[number, number]> = [];
+    const botPts: Array<[number, number]> = [];
+    const outerTop: Array<[number, number]> = [];
+    const outerBot: Array<[number, number]> = [];
 
-    for (const layer of layers) {
-      const coords: Array<[number, number]> = [];
-      for (let i = 0; i < pts; i++) {
-        const u = i / (pts - 1);
-        const x = xStart + u * spanW;
-        const val = sampleMusicalSpec(specCol, u, true);
-        const carrier = Math.sin(u * Math.PI * 5.0);
-        const y = carrier * layer.sign * Math.pow(val, 1.08) * maxAmp * taperEnvelope(u);
-        coords.push([x, y]);
-      }
-      oCtx.beginPath();
-      drawSmoothCurve(oCtx, coords);
-      oCtx.strokeStyle = makeSpanGrad(layer.alpha);
-      oCtx.lineWidth = Math.max(2.2, layer.lw * scaleFactor);
-      oCtx.lineCap = 'round';
-      oCtx.lineJoin = 'round';
-      oCtx.stroke();
+    for (let i = 0; i < pts; i++) {
+      const u = i / (pts - 1);
+      const x = xStart + u * spanW;
+      const amp = Math.max(2.0 * scaleFactor, profile[i] * maxAmp);
+      topPts.push([x, -amp]);
+      botPts.push([x, amp]);
+      outerTop.push([x, -amp * 1.18]);
+      outerBot.push([x, amp * 1.18]);
     }
+
+    // Translucent mirror silk fill
+    const fillGrad = oCtx.createLinearGradient(0, -maxAmp, 0, maxAmp);
+    fillGrad.addColorStop(0, rgbStr(c1, 0.32));
+    fillGrad.addColorStop(0.5, rgbStr(cMid, 0.12));
+    fillGrad.addColorStop(1, rgbStr(c2, 0.32));
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, 0);
+    drawSmoothCurve(oCtx, topPts);
+    for (let i = botPts.length - 1; i >= 0; i--) {
+      oCtx.lineTo(botPts[i][0], botPts[i][1]);
+    }
+    oCtx.closePath();
+    oCtx.fillStyle = fillGrad;
+    oCtx.fill();
+
+    // Soft twin echo curves
+    oCtx.lineCap = 'round';
+    oCtx.lineJoin = 'round';
+    oCtx.strokeStyle = makeSymGrad(0.32);
+    oCtx.lineWidth = Math.max(1.5, 2.2 * scaleFactor);
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, outerTop);
+    oCtx.stroke();
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, outerBot);
+    oCtx.stroke();
+
+    // Primary smooth symmetric contours
+    oCtx.strokeStyle = makeSymGrad(0.96);
+    oCtx.lineWidth = Math.max(2.4, 3.8 * scaleFactor);
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, topPts);
+    oCtx.stroke();
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, botPts);
+    oCtx.stroke();
+
+    // Luminous white-tinted horizontal symmetry spine
+    const spineGrad = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
+    spineGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    spineGrad.addColorStop(0.2, rgbStr(cMid, 0.72));
+    spineGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.94)');
+    spineGrad.addColorStop(0.8, rgbStr(cMid, 0.72));
+    spineGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    oCtx.strokeStyle = spineGrad;
+    oCtx.lineWidth = Math.max(1.4, 2.0 * scaleFactor);
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, 0);
+    oCtx.lineTo(xEnd, 0);
+    oCtx.stroke();
   } else if (style === 'mirror_needles') {
     // 7. Symmetrical Vertical Needles with Soft Feathered Tips (batched gradient passes)
     const count = 84;
     const step = spanW / count;
-    const maxHalfH = h * 0.16;
+    const maxHalfH = wfH * 0.16;
     oCtx.lineWidth = Math.max(1.6, 2.7 * scaleFactor);
     oCtx.lineCap = 'round';
 
@@ -595,25 +732,28 @@ export function renderStudioFrame(
     }
     oCtx.stroke();
   } else if (style === 'silk_aura') {
-    // 8. Soft Feathered Silk Aurora Curtain (3 batched passes instead of 120 gradients/frame)
-    const count = 120;
-    const step = spanW / count;
-    const maxHalfH = h * 0.175;
-    oCtx.lineWidth = Math.max(2.0, step * 1.15);
-    oCtx.lineCap = 'round';
+    // 8. REDESIGNED: Symmetric Aurora Silk Curtain (strictly odd-centered symmetric, velvet-smooth)
+    const count = 97;
+    const step = spanW / (count - 1);
+    const maxHalfH = wfH * 0.18;
+    const profile = buildSymmetricSmoothProfile(specCol, count, {
+      bandStart: 0.0,
+      bandSpan: 0.85,
+      gamma: 0.98,
+      smoothPasses: 5,
+      edgeFloor: 0.02,
+    });
 
     const halfHeights = new Float32Array(count);
     for (let i = 0; i < count; i++) {
-      const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
-      halfHeights[i] = Math.max(
-        3.5 * scaleFactor,
-        Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
-      );
+      halfHeights[i] = Math.max(2.6 * scaleFactor, profile[i] * maxHalfH);
     }
 
-    // Outer feathered veil
-    oCtx.strokeStyle = makeSpanGrad(0.28);
+    oCtx.lineCap = 'round';
+
+    // Layer A: Soft gossamer outer silk veil
+    oCtx.lineWidth = Math.max(2.4, step * 1.45);
+    oCtx.strokeStyle = makeSymGrad(0.24);
     oCtx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xStart + i * step;
@@ -623,155 +763,217 @@ export function renderStudioFrame(
     }
     oCtx.stroke();
 
-    // Mid luminous curtain
-    oCtx.strokeStyle = makeSpanGrad(0.5);
+    // Layer B: Luminous mid silk curtain
+    oCtx.lineWidth = Math.max(1.8, step * 1.05);
+    oCtx.strokeStyle = makeSymGrad(0.58);
     oCtx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xStart + i * step;
-      const midH = halfHeights[i] * 0.62;
+      const midH = halfHeights[i] * 0.64;
       oCtx.moveTo(x, -midH);
       oCtx.lineTo(x, midH);
     }
     oCtx.stroke();
 
-    // Inner bright silk core
-    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.56)';
+    // Layer C: Bright alabaster core filament
+    oCtx.lineWidth = Math.max(1.4, step * 0.72);
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.68)';
     oCtx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xStart + i * step;
-      const coreH = halfHeights[i] * 0.26;
+      const coreH = halfHeights[i] * 0.28;
       oCtx.moveTo(x, -coreH);
       oCtx.lineTo(x, coreH);
     }
     oCtx.stroke();
   } else if (style === 'prism_peaks') {
-    // 9. Inner-Glow Gradient Pill Capsules (batched layered passes)
-    const count = 39;
+    // 9. REDESIGNED: Symmetric Split-Core Prism Capsules with Twin Tip Gems
+    const count = 35;
     const step = spanW / count;
-    const barW = Math.max(5.5 * scaleFactor, step * 0.64);
-    const maxHalfH = h * 0.175;
+    const barW = Math.max(5.0 * scaleFactor, step * 0.56);
+    const maxHalfH = wfH * 0.175;
+    const centerGap = Math.max(3.5 * scaleFactor, barW * 0.45);
+    const profile = buildSymmetricSmoothProfile(specCol, count, {
+      bandStart: 0.0,
+      bandSpan: 0.86,
+      gamma: 1.02,
+      smoothPasses: 2,
+      edgeFloor: 0.08,
+    });
+
+    const halfHeights = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      halfHeights[i] = Math.max(barW * 0.45, profile[i] * maxHalfH);
+    }
+
     oCtx.lineCap = 'round';
+
+    // Outer prism glow capsules (upper & lower symmetrically split by centerGap)
     oCtx.lineWidth = barW;
-
-    const coreCol = lerpColor(c1, [255, 255, 255], 0.28);
-    const halfHeights = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
-      halfHeights[i] = Math.max(
-        barW * 0.42,
-        Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
-      );
-    }
-
-    oCtx.strokeStyle = rgbStr(c2, 0.78);
+    oCtx.strokeStyle = makeSymGrad(0.82);
     oCtx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xStart + (i + 0.5) * step;
-      const halfH = halfHeights[i];
-      oCtx.moveTo(x, -halfH);
-      oCtx.lineTo(x, halfH);
+      const bh = halfHeights[i];
+      oCtx.moveTo(x, -centerGap);
+      oCtx.lineTo(x, -(centerGap + bh));
+      oCtx.moveTo(x, centerGap);
+      oCtx.lineTo(x, centerGap + bh);
     }
     oCtx.stroke();
 
-    oCtx.strokeStyle = rgbStr(cMid, 0.94);
+    // Inner luminous prism highlight bar
+    oCtx.lineWidth = Math.max(2.0, barW * 0.46);
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
     oCtx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xStart + (i + 0.5) * step;
-      const midH = halfHeights[i] * 0.68;
-      oCtx.moveTo(x, -midH);
-      oCtx.lineTo(x, midH);
+      const bh = halfHeights[i] * 0.72;
+      oCtx.moveTo(x, -centerGap);
+      oCtx.lineTo(x, -(centerGap + bh));
+      oCtx.moveTo(x, centerGap);
+      oCtx.lineTo(x, centerGap + bh);
     }
     oCtx.stroke();
 
-    oCtx.strokeStyle = rgbStr(coreCol, 0.98);
+    // Symmetrical pinpoint gem dots at outer tips
+    const gemR = Math.max(1.6, barW * 0.24);
+    const gemOffset = Math.max(5.0 * scaleFactor, barW * 0.72);
+    oCtx.fillStyle = rgbStr(lerpColor(c1, [255, 255, 255], 0.55), 0.9);
     oCtx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xStart + (i + 0.5) * step;
-      const coreH = halfHeights[i] * 0.34;
-      oCtx.moveTo(x, -coreH);
-      oCtx.lineTo(x, coreH);
+      const tipY = centerGap + halfHeights[i] + gemOffset;
+      oCtx.moveTo(x + gemR, -tipY);
+      oCtx.arc(x, -tipY, gemR, 0, Math.PI * 2);
+      oCtx.moveTo(x + gemR, tipY);
+      oCtx.arc(x, tipY, gemR, 0, Math.PI * 2);
     }
-    oCtx.stroke();
+    oCtx.fill();
   } else if (style === 'brush_spectrum') {
-    // 10. Painterly Soft Brush Spectrum Band (batched horizontal gradient fills)
-    const count = 110;
-    const step = spanW / count;
-    const maxHalfH = h * 0.155;
-    const rectW = Math.max(1.8, step * 0.9);
+    // 10. REDESIGNED: Symmetric Zen Calligraphic Brush Wing (smooth tapered symmetric silhouette)
+    const pts = 89;
+    const maxHalfH = wfH * 0.165;
+    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      bandStart: 0.0,
+      bandSpan: 0.88,
+      gamma: 0.96,
+      smoothPasses: 4,
+      edgeFloor: 0.0,
+    });
 
-    const halfHeights = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, false);
-      halfHeights[i] = Math.max(
-        2 * scaleFactor,
-        Math.pow(val, 1.08) * maxHalfH * taperEnvelope(u)
-      );
+    const outerTop: Array<[number, number]> = [];
+    const outerBot: Array<[number, number]> = [];
+    const innerTop: Array<[number, number]> = [];
+    const innerBot: Array<[number, number]> = [];
+
+    for (let i = 0; i < pts; i++) {
+      const u = i / (pts - 1);
+      const x = xStart + u * spanW;
+      const amp = Math.max(1.5 * scaleFactor, profile[i] * maxHalfH);
+      outerTop.push([x, -amp]);
+      outerBot.push([x, amp]);
+      innerTop.push([x, -amp * 0.48]);
+      innerBot.push([x, amp * 0.48]);
     }
 
-    oCtx.fillStyle = makeSpanGrad(0.32);
-    for (let i = 0; i < count; i++) {
-      const x = xStart + i * step;
-      const halfH = halfHeights[i];
-      oCtx.fillRect(x, -halfH, rectW, halfH * 2);
+    // Outer translucent calligraphic ink wing
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, 0);
+    drawSmoothCurve(oCtx, outerTop);
+    for (let i = outerBot.length - 1; i >= 0; i--) {
+      oCtx.lineTo(outerBot[i][0], outerBot[i][1]);
     }
+    oCtx.closePath();
+    oCtx.fillStyle = makeSymGrad(0.42);
+    oCtx.fill();
 
-    oCtx.fillStyle = makeSpanGrad(0.76);
-    for (let i = 0; i < count; i++) {
-      const x = xStart + i * step;
-      const midH = halfHeights[i] * 0.54;
-      oCtx.fillRect(x, -midH, rectW, midH * 2);
+    // Inner vivid brush pigment body
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, 0);
+    drawSmoothCurve(oCtx, innerTop);
+    for (let i = innerBot.length - 1; i >= 0; i--) {
+      oCtx.lineTo(innerBot[i][0], innerBot[i][1]);
     }
+    oCtx.closePath();
+    oCtx.fillStyle = makeSymGrad(0.84);
+    oCtx.fill();
 
-    oCtx.fillStyle = 'rgba(255, 255, 255, 0.36)';
-    for (let i = 0; i < count; i++) {
-      const x = xStart + i * step;
-      const coreH = halfHeights[i] * 0.22;
-      oCtx.fillRect(x, -coreH, rectW, coreH * 2);
-    }
+    // Fine horizontal calligraphy bristle strokes (strictly symmetric)
+    oCtx.lineCap = 'round';
+    oCtx.lineJoin = 'round';
+    oCtx.strokeStyle = makeSymGrad(0.95);
+    oCtx.lineWidth = Math.max(1.8, 2.8 * scaleFactor);
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, outerTop);
+    oCtx.stroke();
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, outerBot);
+    oCtx.stroke();
+
+    // Soft white brush spine highlight
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    oCtx.lineWidth = Math.max(1.2, 2.0 * scaleFactor);
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, innerTop);
+    oCtx.stroke();
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, innerBot);
+    oCtx.stroke();
   } else if (style === 'harmonic_waves') {
-    // 11. Overlapping Harmonic Ribbons (Driven by Low, Mid, and High musical pitch regions without fake phase scrolling)
-    const pts = 68;
-    const maxAmp = h * 0.155;
-    const bands = [
-      { bandOffset: 0.0, bandScale: 0.45, dir: 1, col: c1, fillAlpha: 0.26 },
-      { bandOffset: 0.25, bandScale: 0.5, dir: -1, col: cMid, fillAlpha: 0.26 },
-      { bandOffset: 0.5, bandScale: 0.45, dir: 1, col: c2, fillAlpha: 0.26 },
+    // 11. REDESIGNED: Symmetric 3-Layer Nested Harmonic Petals (Low / Mid / High, exact mirror symmetry)
+    const pts = 77;
+    const maxAmp = wfH * 0.175;
+    const layers = [
+      { bandStart: 0.0, bandSpan: 0.44, scale: 1.0, col: c1, fillA: 0.24, strokeA: 0.92, lw: 2.8 },
+      { bandStart: 0.18, bandSpan: 0.52, scale: 0.76, col: cMid, fillA: 0.28, strokeA: 0.95, lw: 2.4 },
+      { bandStart: 0.42, bandSpan: 0.48, scale: 0.52, col: c2, fillA: 0.34, strokeA: 0.98, lw: 2.0 },
     ];
 
-    for (const b of bands) {
+    oCtx.lineCap = 'round';
+    oCtx.lineJoin = 'round';
+
+    for (const lyr of layers) {
+      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+        bandStart: lyr.bandStart,
+        bandSpan: lyr.bandSpan,
+        gamma: 1.0,
+        smoothPasses: 4,
+        edgeFloor: 0.0,
+      });
+
       const top: Array<[number, number]> = [];
       const bot: Array<[number, number]> = [];
       for (let i = 0; i < pts; i++) {
         const u = i / (pts - 1);
         const x = xStart + u * spanW;
-        const dist = Math.abs(u - 0.5) * 2;
-        const subBandU = Math.min(0.95, b.bandOffset + (1 - dist) * b.bandScale);
-        const val = sampleSpec(specCol, subBandU);
-        const amp = Math.pow(val, 1.08) * maxAmp * taperEnvelope(u);
-        top.push([x, b.dir * amp]);
-        bot.push([x, -b.dir * amp * 0.62]);
+        const amp = Math.max(1.5 * scaleFactor, profile[i] * maxAmp * lyr.scale);
+        top.push([x, -amp]);
+        bot.push([x, amp]);
       }
 
       oCtx.beginPath();
+      oCtx.moveTo(xStart, 0);
       drawSmoothCurve(oCtx, top);
-      for (let i = bot.length - 1; i >= 0; i--) oCtx.lineTo(bot[i][0], bot[i][1]);
+      for (let i = bot.length - 1; i >= 0; i--) {
+        oCtx.lineTo(bot[i][0], bot[i][1]);
+      }
       oCtx.closePath();
-      oCtx.fillStyle = rgbStr(b.col, b.fillAlpha);
+      oCtx.fillStyle = rgbStr(lyr.col, lyr.fillA);
       oCtx.fill();
 
+      oCtx.strokeStyle = rgbStr(lerpColor(lyr.col, [255, 255, 255], 0.22), lyr.strokeA);
+      oCtx.lineWidth = Math.max(1.6, lyr.lw * scaleFactor);
       oCtx.beginPath();
       drawSmoothCurve(oCtx, top);
-      oCtx.strokeStyle = rgbStr(b.col, 0.92);
-      oCtx.lineWidth = Math.max(1.8, 2.5 * scaleFactor);
-      oCtx.lineCap = 'round';
-      oCtx.lineJoin = 'round';
+      oCtx.stroke();
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, bot);
       oCtx.stroke();
     }
   } else if (style === 'dot_mountains') {
     // 12. Glowing Laser Waveform + Bokeh Sparkles (Image 3: Phase-locked to true musical spectrum, zero fake scrolling)
-    const maxAmp = h * 0.175;
+    const maxAmp = wfH * 0.175;
 
     // Layer A: Soft out-of-focus bokeh circles in background (glowing brighter when that frequency band hits)
     const bokehCount = 20;
@@ -872,7 +1074,7 @@ export function renderStudioFrame(
     const cols = 52;
     const stepX = spanW / cols;
     const cellW = Math.max(3.2 * scaleFactor, stepX * 0.68);
-    const cellH = Math.max(3.0 * scaleFactor, cellW * 0.86);
+    const cellH = Math.max(2.4 * scaleFactor, cellW * 0.86 * wfScaleY);
     const gapY = Math.max(1.4 * scaleFactor, cellH * 0.28);
     const centerGap = Math.max(4.0 * scaleFactor, cellH * 0.85);
     const maxHalfRows = 10;
@@ -903,35 +1105,50 @@ export function renderStudioFrame(
       }
     }
   } else if (style === 'triple_sine') {
-    // 14. Three Intertwined Glowing Sine Ribbons (Synced to Low, Mid, and High pitch bands without fake timer spin)
-    const pts = 72;
-    const maxAmp = h * 0.145;
+    // 14. REDESIGNED: Symmetric 3-Ribbon Harmonic Braid (even-symmetric cosine modulation, rock-steady & mirrored)
+    const pts = 85;
+    const maxAmp = wfH * 0.16;
     const ribbons = [
-      { phase: 0.0, bandShift: 0.0, col: c1, lw: 3.8 },
-      { phase: 2.1, bandShift: 0.28, col: cMid, lw: 3.4 },
-      { phase: 4.2, bandShift: 0.55, col: c2, lw: 3.6 },
+      { cycles: 1.5, bandStart: 0.0, bandSpan: 0.55, mult: 1.0, col: c1, lw: 3.4, alpha: 0.95 },
+      { cycles: 2.5, bandStart: 0.18, bandSpan: 0.55, mult: 0.82, col: cMid, lw: 2.8, alpha: 0.9 },
+      { cycles: 3.5, bandStart: 0.36, bandSpan: 0.54, mult: 0.66, col: c2, lw: 2.4, alpha: 0.88 },
     ];
 
+    oCtx.lineCap = 'round';
+    oCtx.lineJoin = 'round';
+
     for (const r of ribbons) {
-      const coords: Array<[number, number]> = [];
+      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+        bandStart: r.bandStart,
+        bandSpan: r.bandSpan,
+        gamma: 1.0,
+        smoothPasses: 4,
+        edgeFloor: 0.0,
+      });
+
+      const posCurve: Array<[number, number]> = [];
+      const negCurve: Array<[number, number]> = [];
       for (let i = 0; i < pts; i++) {
         const u = i / (pts - 1);
         const x = xStart + u * spanW;
-        const bandU = Math.min(0.95, u * 0.45 + r.bandShift);
-        const val = sampleSpec(specCol, bandU);
-        const y =
-          Math.sin(u * Math.PI * 4.5 + r.phase) *
-          Math.pow(val, 1.08) *
-          maxAmp *
-          taperEnvelope(u);
-        coords.push([x, y]);
+        // Even-symmetric distance from center: cos(dist * PI * cycles) is strictly identical on left & right!
+        const dist = Math.abs(u - 0.5) * 2;
+        const carrier = Math.cos(dist * Math.PI * r.cycles);
+        const y = carrier * profile[i] * maxAmp * r.mult;
+        posCurve.push([x, y]);
+        negCurve.push([x, -y]);
       }
+
+      oCtx.strokeStyle = rgbStr(r.col, r.alpha);
+      oCtx.lineWidth = Math.max(1.8, r.lw * scaleFactor);
       oCtx.beginPath();
-      drawSmoothCurve(oCtx, coords);
-      oCtx.strokeStyle = rgbStr(r.col, 0.94);
-      oCtx.lineWidth = Math.max(2.2, r.lw * scaleFactor);
-      oCtx.lineCap = 'round';
-      oCtx.lineJoin = 'round';
+      drawSmoothCurve(oCtx, posCurve);
+      oCtx.stroke();
+
+      oCtx.strokeStyle = rgbStr(lerpColor(r.col, [255, 255, 255], 0.25), r.alpha * 0.72);
+      oCtx.lineWidth = Math.max(1.4, r.lw * 0.72 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, negCurve);
       oCtx.stroke();
     }
   } else if (style === 'seismic_line') {
@@ -940,7 +1157,7 @@ export function renderStudioFrame(
     const step = spanW / count;
     const barW = Math.max(6 * scaleFactor, step * 0.58);
     const capH = Math.max(3.2 * scaleFactor, barW * 0.15);
-    const maxBarH = h * 0.16;
+    const maxBarH = wfH * 0.16;
     const lineThickness = Math.max(2.2 * scaleFactor, 3.2 * scaleFactor);
 
     for (let i = 0; i < count; i++) {
@@ -982,181 +1199,266 @@ export function renderStudioFrame(
     oCtx.fillStyle = makeSpanGrad(0.98);
     oCtx.fillRect(xStart, -lineThickness / 2, spanW, lineThickness);
   } else if (style === 'dj_dual_deck') {
-    // 16. DJ Stereo Dual-Deck Fluid Waveform (Rekordbox/Serato-inspired smooth stereo mirror waves)
-    const pts = 84;
-    const maxAmp = h * 0.155;
-    const phase = framePhase * 0.045;
+    // 16. REDESIGNED: Symmetric DJ Stereo Dual-Deck Mirror (zero fake wobble, crisp cue rail + beat ticks)
+    const pts = 89;
+    const maxAmp = wfH * 0.165;
+    const railGap = Math.max(2.5 * scaleFactor, 3.5 * scaleFactor);
+    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      bandStart: 0.0,
+      bandSpan: 0.86,
+      gamma: 0.98,
+      smoothPasses: 4,
+      edgeFloor: 0.0,
+    });
+
     const topDeck: Array<[number, number]> = [];
     const botDeck: Array<[number, number]> = [];
-
     for (let i = 0; i < pts; i++) {
       const u = i / (pts - 1);
       const x = xStart + u * spanW;
-      const val = sampleMusicalSpec(specCol, u, true);
-      const waveMotion = 0.84 + 0.16 * Math.sin(u * Math.PI * 3.0 - phase);
-      const amp = Math.pow(val, 1.04) * maxAmp * taperEnvelope(u) * waveMotion;
-      topDeck.push([x, -amp]);
-      botDeck.push([x, amp * 0.86]);
+      const amp = Math.max(2.0 * scaleFactor, profile[i] * maxAmp);
+      topDeck.push([x, -(railGap + amp)]);
+      botDeck.push([x, railGap + amp]);
     }
 
     // Upper stereo deck translucent gradient fill
-    const topFill = oCtx.createLinearGradient(0, -maxAmp, 0, 0);
-    topFill.addColorStop(0, rgbStr(c1, 0.72));
-    topFill.addColorStop(1, rgbStr(cMid, 0.14));
+    const topFill = oCtx.createLinearGradient(0, -(railGap + maxAmp), 0, -railGap);
+    topFill.addColorStop(0, rgbStr(c1, 0.78));
+    topFill.addColorStop(0.55, rgbStr(cMid, 0.36));
+    topFill.addColorStop(1, rgbStr(cMid, 0.08));
     oCtx.beginPath();
-    oCtx.moveTo(xStart, 0);
+    oCtx.moveTo(xStart, -railGap);
     drawSmoothCurve(oCtx, topDeck);
-    oCtx.lineTo(xEnd, 0);
+    oCtx.lineTo(xEnd, -railGap);
     oCtx.closePath();
     oCtx.fillStyle = topFill;
     oCtx.fill();
 
-    // Lower stereo deck translucent gradient fill
-    const botFill = oCtx.createLinearGradient(0, 0, 0, maxAmp);
-    botFill.addColorStop(0, rgbStr(cMid, 0.14));
-    botFill.addColorStop(1, rgbStr(c2, 0.68));
+    // Lower stereo deck exact mirror gradient fill
+    const botFill = oCtx.createLinearGradient(0, railGap, 0, railGap + maxAmp);
+    botFill.addColorStop(0, rgbStr(cMid, 0.08));
+    botFill.addColorStop(0.45, rgbStr(cMid, 0.36));
+    botFill.addColorStop(1, rgbStr(c2, 0.78));
     oCtx.beginPath();
-    oCtx.moveTo(xStart, 0);
+    oCtx.moveTo(xStart, railGap);
     drawSmoothCurve(oCtx, botDeck);
-    oCtx.lineTo(xEnd, 0);
+    oCtx.lineTo(xEnd, railGap);
     oCtx.closePath();
     oCtx.fillStyle = botFill;
     oCtx.fill();
 
-    // Silky glowing outer contour strokes
+    // Crisp symmetric outer contour strokes
     oCtx.lineCap = 'round';
     oCtx.lineJoin = 'round';
     oCtx.lineWidth = Math.max(2.2, 3.4 * scaleFactor);
-    oCtx.strokeStyle = makeSpanGrad(0.95);
+    oCtx.strokeStyle = makeSymGrad(0.96);
     oCtx.beginPath();
     drawSmoothCurve(oCtx, topDeck);
     oCtx.stroke();
-
-    oCtx.lineWidth = Math.max(1.8, 2.8 * scaleFactor);
-    oCtx.strokeStyle = makeSpanGrad(0.82);
     oCtx.beginPath();
     drawSmoothCurve(oCtx, botDeck);
     oCtx.stroke();
 
-    // Crisp luminous center cue rail
-    oCtx.strokeStyle = rgbStr(lerpColor(cMid, [255, 255, 255], 0.55), 0.9);
-    oCtx.lineWidth = Math.max(1.4, 2.0 * scaleFactor);
+    // Luminous center cue rail + symmetric beat-grid tick markers
+    const railGrad = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
+    railGrad.addColorStop(0, rgbStr(c2, 0));
+    railGrad.addColorStop(0.12, rgbStr(cMid, 0.78));
+    railGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.96)');
+    railGrad.addColorStop(0.88, rgbStr(cMid, 0.78));
+    railGrad.addColorStop(1, rgbStr(c2, 0));
+    oCtx.strokeStyle = railGrad;
+    oCtx.lineWidth = Math.max(1.6, 2.2 * scaleFactor);
     oCtx.beginPath();
     oCtx.moveTo(xStart, 0);
     oCtx.lineTo(xEnd, 0);
     oCtx.stroke();
+
+    const tickCount = 17;
+    const tickH = Math.max(3.0, 5.0 * scaleFactor);
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+    oCtx.lineWidth = Math.max(1.2, 1.6 * scaleFactor);
+    oCtx.beginPath();
+    for (let t = 1; t < tickCount - 1; t++) {
+      const tx = xStart + (t / (tickCount - 1)) * spanW;
+      oCtx.moveTo(tx, -tickH);
+      oCtx.lineTo(tx, tickH);
+    }
+    oCtx.stroke();
   } else if (style === 'dj_club_eq') {
-    // 17. DJ Smooth Velvet Club Equalizer with Floating Luminous Peak Orbs
-    const count = 28;
+    // 17. REDESIGNED: Symmetric Velvet Club EQ (exact odd center, smooth mirrored reflection + floating orbs)
+    const count = 31;
     const step = spanW / count;
-    const barW = Math.max(6 * scaleFactor, step * 0.54);
-    const maxBarH = h * 0.175;
-    const baseY = maxBarH * 0.25;
+    const barW = Math.max(5.5 * scaleFactor, step * 0.56);
+    const maxBarH = wfH * 0.18;
+    const baselineY = maxBarH * 0.16;
+    const profile = buildSymmetricSmoothProfile(specCol, count, {
+      bandStart: 0.0,
+      bandSpan: 0.86,
+      gamma: 1.0,
+      smoothPasses: 2,
+      edgeFloor: 0.08,
+    });
+
+    const barHeights = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      barHeights[i] = Math.max(barW * 0.55, profile[i] * maxBarH);
+    }
+
     oCtx.lineCap = 'round';
 
+    // Lower soft mirrored reflection bars (batched)
+    oCtx.lineWidth = barW;
+    oCtx.strokeStyle = makeSymGrad(0.28);
+    oCtx.beginPath();
     for (let i = 0; i < count; i++) {
-      const u = i / (count - 1);
-      const val = sampleMusicalSpec(specCol, u, true);
-      const col = sampleColor3(c1, cMid, c2, u);
-      const hiCol = lerpColor(col, [255, 255, 255], 0.48);
-      const bh = Math.max(barW * 0.65, Math.pow(val, 1.04) * maxBarH * taperEnvelope(u));
       const x = xStart + (i + 0.5) * step;
-      const yTop = baseY - bh;
-
-      // Soft bottom reflection fade
-      const reflGrad = oCtx.createLinearGradient(x, baseY, x, baseY + bh * 0.38);
-      reflGrad.addColorStop(0, rgbStr(col, 0.34));
-      reflGrad.addColorStop(1, rgbStr(col, 0));
-      oCtx.strokeStyle = reflGrad;
-      oCtx.lineWidth = barW;
-      oCtx.beginPath();
-      oCtx.moveTo(x, baseY + 3 * scaleFactor);
-      oCtx.lineTo(x, baseY + bh * 0.38);
-      oCtx.stroke();
-
-      // Main silky rounded bar
-      const vGrad = oCtx.createLinearGradient(x, yTop, x, baseY);
-      vGrad.addColorStop(0, rgbStr(hiCol, 0.98));
-      vGrad.addColorStop(0.45, rgbStr(col, 0.92));
-      vGrad.addColorStop(1, rgbStr(lerpColor(col, [10, 15, 30], 0.35), 0.72));
-      oCtx.strokeStyle = vGrad;
-      oCtx.lineWidth = barW;
-      oCtx.beginPath();
-      oCtx.moveTo(x, baseY);
-      oCtx.lineTo(x, yTop);
-      oCtx.stroke();
-
-      // Floating glowing orb above each column
-      const orbGap = Math.max(6 * scaleFactor, (7 + val * 12) * scaleFactor);
-      const orbR = Math.max(2.0, barW * 0.32);
-      oCtx.fillStyle = rgbStr(hiCol, 0.92);
-      oCtx.beginPath();
-      oCtx.arc(x, yTop - orbGap, orbR, 0, Math.PI * 2);
-      oCtx.fill();
+      const reflH = barHeights[i] * 0.46;
+      oCtx.moveTo(x, baselineY + 3 * scaleFactor);
+      oCtx.lineTo(x, baselineY + 3 * scaleFactor + reflH);
     }
+    oCtx.stroke();
+
+    // Main silky rounded upper EQ columns (batched)
+    oCtx.lineWidth = barW;
+    oCtx.strokeStyle = makeSymGrad(0.92);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      oCtx.moveTo(x, baselineY);
+      oCtx.lineTo(x, baselineY - barHeights[i]);
+    }
+    oCtx.stroke();
+
+    // Bright inner club core streak
+    oCtx.lineWidth = Math.max(2.0, barW * 0.38);
+    oCtx.strokeStyle = 'rgba(255, 255, 255, 0.52)';
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      oCtx.moveTo(x, baselineY - barHeights[i] * 0.12);
+      oCtx.lineTo(x, baselineY - barHeights[i] * 0.88);
+    }
+    oCtx.stroke();
+
+    // Symmetric floating luminous orbs hovering steadily above each bar
+    const orbR = Math.max(2.0, barW * 0.3);
+    oCtx.fillStyle = rgbStr(lerpColor(c1, [255, 255, 255], 0.55), 0.94);
+    oCtx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const x = xStart + (i + 0.5) * step;
+      const orbGap = Math.max(6 * scaleFactor, (6 + profile[i] * 10) * scaleFactor);
+      const oy = baselineY - barHeights[i] - orbGap;
+      oCtx.moveTo(x + orbR, oy);
+      oCtx.arc(x, oy, orbR, 0, Math.PI * 2);
+    }
+    oCtx.fill();
+
+    // Clean luminous club baseline
+    const baseGrad = oCtx.createLinearGradient(xStart, baselineY, xEnd, baselineY);
+    baseGrad.addColorStop(0, rgbStr(c2, 0));
+    baseGrad.addColorStop(0.15, rgbStr(cMid, 0.72));
+    baseGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.85)');
+    baseGrad.addColorStop(0.85, rgbStr(cMid, 0.72));
+    baseGrad.addColorStop(1, rgbStr(c2, 0));
+    oCtx.strokeStyle = baseGrad;
+    oCtx.lineWidth = Math.max(1.4, 2.0 * scaleFactor);
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, baselineY);
+    oCtx.lineTo(xEnd, baselineY);
+    oCtx.stroke();
   } else if (style === 'dj_liquid_plasma') {
-    // 18. DJ Liquid Plasma Silk Waves (3 smooth gliding translucent layers)
-    const pts = 76;
-    const maxAmp = h * 0.165;
-    const phase = framePhase * 0.038;
-    const layers = [
-      { speed: 1.0, freq: 2.6, shift: 0.0, bandShift: 0.0, col: c1, alpha: 0.32, strokeA: 0.92 },
-      { speed: -0.75, freq: 3.4, shift: 1.6, bandShift: 0.25, col: cMid, alpha: 0.28, strokeA: 0.88 },
-      { speed: 0.6, freq: 4.2, shift: 3.2, bandShift: 0.5, col: c2, alpha: 0.24, strokeA: 0.9 },
+    // 18. REDESIGNED: Symmetric Velvet Plasma Lotus (3 ultra-smooth concentric mirrored silk shells)
+    const pts = 85;
+    const maxAmp = wfH * 0.175;
+    const shells = [
+      { bandStart: 0.0, bandSpan: 0.85, scale: 1.0, smooth: 6, col: c1, fillA: 0.24, strokeA: 0.86, lw: 2.6 },
+      { bandStart: 0.12, bandSpan: 0.76, scale: 0.72, smooth: 5, col: cMid, fillA: 0.3, strokeA: 0.92, lw: 2.2 },
+      { bandStart: 0.26, bandSpan: 0.66, scale: 0.44, smooth: 4, col: c2, fillA: 0.36, strokeA: 0.96, lw: 1.8 },
     ];
 
-    for (const lyr of layers) {
+    oCtx.lineCap = 'round';
+    oCtx.lineJoin = 'round';
+
+    for (const shell of shells) {
+      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+        bandStart: shell.bandStart,
+        bandSpan: shell.bandSpan,
+        gamma: 0.94,
+        smoothPasses: shell.smooth,
+        edgeFloor: 0.0,
+      });
+
       const topPts: Array<[number, number]> = [];
       const botPts: Array<[number, number]> = [];
       for (let i = 0; i < pts; i++) {
         const u = i / (pts - 1);
         const x = xStart + u * spanW;
-        const bandU = Math.min(0.95, Math.abs(u - 0.5) * 1.1 + lyr.bandShift);
-        const val = sampleSpec(specCol, bandU);
-        const swell = 0.72 + 0.28 * Math.sin(u * Math.PI * lyr.freq + phase * lyr.speed + lyr.shift);
-        const amp = Math.pow(val, 1.02) * maxAmp * taperEnvelope(u) * swell;
+        const amp = Math.max(1.8 * scaleFactor, profile[i] * maxAmp * shell.scale);
         topPts.push([x, -amp]);
-        botPts.push([x, amp * 0.76]);
+        botPts.push([x, amp]);
       }
 
       oCtx.beginPath();
+      oCtx.moveTo(xStart, 0);
       drawSmoothCurve(oCtx, topPts);
       for (let i = botPts.length - 1; i >= 0; i--) {
         oCtx.lineTo(botPts[i][0], botPts[i][1]);
       }
       oCtx.closePath();
-      oCtx.fillStyle = rgbStr(lyr.col, lyr.alpha);
+      oCtx.fillStyle = rgbStr(shell.col, shell.fillA);
       oCtx.fill();
 
-      oCtx.lineCap = 'round';
-      oCtx.lineJoin = 'round';
-      oCtx.strokeStyle = rgbStr(lerpColor(lyr.col, [255, 255, 255], 0.28), lyr.strokeA);
-      oCtx.lineWidth = Math.max(2.0, 2.8 * scaleFactor);
+      oCtx.strokeStyle = rgbStr(lerpColor(shell.col, [255, 255, 255], 0.34), shell.strokeA);
+      oCtx.lineWidth = Math.max(1.5, shell.lw * scaleFactor);
       oCtx.beginPath();
       drawSmoothCurve(oCtx, topPts);
       oCtx.stroke();
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, botPts);
+      oCtx.stroke();
     }
-  } else if (style === 'dj_pulse_horizon') {
-    // 19. DJ Sub-Bass Pulse Horizon (wide liquid dome with mirrored lake shimmer)
-    const pts = 90;
-    const maxAmp = h * 0.18;
-    const phase = framePhase * 0.032;
-    const upper: Array<[number, number]> = [];
-    const lower: Array<[number, number]> = [];
 
+    // Soft glowing center plasma filament
+    const coreGrad = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
+    coreGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    coreGrad.addColorStop(0.25, 'rgba(255, 255, 255, 0.55)');
+    coreGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.92)');
+    coreGrad.addColorStop(0.75, 'rgba(255, 255, 255, 0.55)');
+    coreGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    oCtx.strokeStyle = coreGrad;
+    oCtx.lineWidth = Math.max(1.4, 2.2 * scaleFactor);
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, 0);
+    oCtx.lineTo(xEnd, 0);
+    oCtx.stroke();
+  } else if (style === 'dj_pulse_horizon') {
+    // 19. REDESIGNED: Symmetric Sub-Bass Cathedral Horizon (calm symmetric dome + serene lake shimmer)
+    const pts = 93;
+    const maxAmp = wfH * 0.185;
+    const profile = buildSymmetricSmoothProfile(specCol, pts, {
+      bandStart: 0.0,
+      bandSpan: 0.82,
+      gamma: 0.96,
+      smoothPasses: 5,
+      edgeFloor: 0.0,
+    });
+
+    const upper: Array<[number, number]> = [];
+    const innerUpper: Array<[number, number]> = [];
+    const lower: Array<[number, number]> = [];
     for (let i = 0; i < pts; i++) {
       const u = i / (pts - 1);
       const x = xStart + u * spanW;
-      const val = sampleMusicalSpec(specCol, u, true);
-      const flow = 0.88 + 0.12 * Math.cos(u * Math.PI * 4.0 - phase);
-      const dome = Math.pow(val, 1.03) * maxAmp * taperEnvelope(u) * flow;
+      const dome = Math.max(1.8 * scaleFactor, profile[i] * maxAmp);
       upper.push([x, -dome]);
-      lower.push([x, dome * 0.45]);
+      innerUpper.push([x, -dome * 0.56]);
+      lower.push([x, dome * 0.55]);
     }
 
+    // Upper glowing sub-bass cathedral dome
     const skyGrad = oCtx.createLinearGradient(0, -maxAmp, 0, 0);
-    skyGrad.addColorStop(0, rgbStr(c1, 0.82));
-    skyGrad.addColorStop(0.5, rgbStr(cMid, 0.46));
+    skyGrad.addColorStop(0, rgbStr(c1, 0.84));
+    skyGrad.addColorStop(0.52, rgbStr(cMid, 0.44));
     skyGrad.addColorStop(1, rgbStr(c2, 0.08));
     oCtx.beginPath();
     oCtx.moveTo(xStart, 0);
@@ -1166,8 +1468,22 @@ export function renderStudioFrame(
     oCtx.fillStyle = skyGrad;
     oCtx.fill();
 
-    const waterGrad = oCtx.createLinearGradient(0, 0, 0, maxAmp * 0.45);
-    waterGrad.addColorStop(0, rgbStr(cMid, 0.38));
+    // Inner bright core dome
+    const innerSkyGrad = oCtx.createLinearGradient(0, -maxAmp * 0.56, 0, 0);
+    innerSkyGrad.addColorStop(0, 'rgba(255, 255, 255, 0.36)');
+    innerSkyGrad.addColorStop(1, 'rgba(255, 255, 255, 0.02)');
+    oCtx.beginPath();
+    oCtx.moveTo(xStart, 0);
+    drawSmoothCurve(oCtx, innerUpper);
+    oCtx.lineTo(xEnd, 0);
+    oCtx.closePath();
+    oCtx.fillStyle = innerSkyGrad;
+    oCtx.fill();
+
+    // Calm symmetrical lake reflection
+    const waterGrad = oCtx.createLinearGradient(0, 0, 0, maxAmp * 0.55);
+    waterGrad.addColorStop(0, rgbStr(cMid, 0.42));
+    waterGrad.addColorStop(0.55, rgbStr(c2, 0.2));
     waterGrad.addColorStop(1, rgbStr(c2, 0.02));
     oCtx.beginPath();
     oCtx.moveTo(xStart, 0);
@@ -1177,20 +1493,28 @@ export function renderStudioFrame(
     oCtx.fillStyle = waterGrad;
     oCtx.fill();
 
+    // Crisp symmetric upper ridge stroke
     oCtx.lineCap = 'round';
     oCtx.lineJoin = 'round';
-    oCtx.strokeStyle = makeSpanGrad(0.98);
-    oCtx.lineWidth = Math.max(2.6, 3.8 * scaleFactor);
+    oCtx.strokeStyle = makeSymGrad(0.98);
+    oCtx.lineWidth = Math.max(2.4, 3.6 * scaleFactor);
     oCtx.beginPath();
     drawSmoothCurve(oCtx, upper);
     oCtx.stroke();
 
-    // Horizon glow line
+    // Soft reflected lower ridge stroke
+    oCtx.strokeStyle = makeSymGrad(0.38);
+    oCtx.lineWidth = Math.max(1.4, 2.0 * scaleFactor);
+    oCtx.beginPath();
+    drawSmoothCurve(oCtx, lower);
+    oCtx.stroke();
+
+    // Razor-sharp luminous horizon laser line
     const hGrad = oCtx.createLinearGradient(xStart, 0, xEnd, 0);
-    hGrad.addColorStop(0, rgbStr(c1, 0));
-    hGrad.addColorStop(0.15, rgbStr(c1, 0.9));
-    hGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.95)');
-    hGrad.addColorStop(0.85, rgbStr(c2, 0.9));
+    hGrad.addColorStop(0, rgbStr(c2, 0));
+    hGrad.addColorStop(0.14, rgbStr(cMid, 0.88));
+    hGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.98)');
+    hGrad.addColorStop(0.86, rgbStr(cMid, 0.88));
     hGrad.addColorStop(1, rgbStr(c2, 0));
     oCtx.strokeStyle = hGrad;
     oCtx.lineWidth = Math.max(2.0, 2.8 * scaleFactor);
@@ -1199,46 +1523,75 @@ export function renderStudioFrame(
     oCtx.lineTo(xEnd, 0);
     oCtx.stroke();
   } else if (style === 'dj_vinyl_arc') {
-    // 20. DJ Vinyl Groove Ribbon Arcs (sweeping fluid stereo ribbons with luminous beads)
-    const pts = 80;
-    const maxAmp = h * 0.145;
-    const phase = framePhase * 0.04;
+    // 20. REDESIGNED: Symmetric Winged Vinyl Arch (3 nested symmetric arches + paired luminous pearls)
+    const pts = 85;
+    const maxAmp = wfH * 0.165;
+    const archBase = wfH * 0.032;
     const strands = [
-      { mult: 1.0, phaseOff: 0.0, bandShift: 0.0, col: c1, lw: 3.4 },
-      { mult: 0.78, phaseOff: 1.35, bandShift: 0.22, col: cMid, lw: 2.8 },
-      { mult: 0.62, phaseOff: 2.7, bandShift: 0.45, col: c2, lw: 2.4 },
+      { mult: 1.0, bandStart: 0.0, bandSpan: 0.82, col: c1, lw: 3.4, alpha: 0.96 },
+      { mult: 0.72, bandStart: 0.16, bandSpan: 0.72, col: cMid, lw: 2.6, alpha: 0.88 },
+      { mult: 0.46, bandStart: 0.34, bandSpan: 0.6, col: c2, lw: 2.0, alpha: 0.82 },
     ];
+
+    oCtx.lineCap = 'round';
+    oCtx.lineJoin = 'round';
 
     for (let sIdx = 0; sIdx < strands.length; sIdx++) {
       const sCfg = strands[sIdx];
-      const coords: Array<[number, number]> = [];
+      const profile = buildSymmetricSmoothProfile(specCol, pts, {
+        bandStart: sCfg.bandStart,
+        bandSpan: sCfg.bandSpan,
+        gamma: 0.96,
+        smoothPasses: 5,
+        edgeFloor: 0.0,
+      });
+
+      const upperArc: Array<[number, number]> = [];
+      const lowerArc: Array<[number, number]> = [];
       for (let i = 0; i < pts; i++) {
         const u = i / (pts - 1);
         const x = xStart + u * spanW;
-        const bandU = Math.min(0.95, u * 0.52 + sCfg.bandShift);
-        const val = sampleSpec(specCol, bandU);
-        const carrier = Math.sin(u * Math.PI * 3.5 + phase + sCfg.phaseOff);
-        const y = carrier * Math.pow(val, 1.02) * maxAmp * sCfg.mult * taperEnvelope(u);
-        coords.push([x, y]);
+        // Gentle symmetric arch envelope: sin(u * PI) is strictly mirror-symmetric
+        const arch = Math.sin(u * Math.PI) * archBase * sCfg.mult;
+        const lift = profile[i] * maxAmp * sCfg.mult;
+        upperArc.push([x, -(arch + lift)]);
+        lowerArc.push([x, arch + lift]);
       }
 
-      oCtx.lineCap = 'round';
-      oCtx.lineJoin = 'round';
-      oCtx.strokeStyle = rgbStr(sCfg.col, 0.92);
-      oCtx.lineWidth = Math.max(2.0, sCfg.lw * scaleFactor);
+      oCtx.strokeStyle = rgbStr(sCfg.col, sCfg.alpha);
+      oCtx.lineWidth = Math.max(1.8, sCfg.lw * scaleFactor);
       oCtx.beginPath();
-      drawSmoothCurve(oCtx, coords);
+      drawSmoothCurve(oCtx, upperArc);
       oCtx.stroke();
 
-      // Subtle glowing groove beads along the primary strand
+      oCtx.strokeStyle = rgbStr(sCfg.col, sCfg.alpha * 0.75);
+      oCtx.lineWidth = Math.max(1.5, sCfg.lw * 0.82 * scaleFactor);
+      oCtx.beginPath();
+      drawSmoothCurve(oCtx, lowerArc);
+      oCtx.stroke();
+
+      // Strictly symmetric luminous pearls paired around the exact center on the primary arch
       if (sIdx === 0) {
-        const beadCol = lerpColor(c1, [255, 255, 255], 0.52);
-        oCtx.fillStyle = rgbStr(beadCol, 0.92);
-        for (let b = 4; b < coords.length - 4; b += 7) {
-          oCtx.beginPath();
-          oCtx.arc(coords[b][0], coords[b][1], Math.max(2.2, 3.6 * scaleFactor), 0, Math.PI * 2);
-          oCtx.fill();
+        const beadCol = lerpColor(c1, [255, 255, 255], 0.56);
+        const beadR = Math.max(2.0, 3.3 * scaleFactor);
+        const midIdx = Math.floor(pts / 2);
+        oCtx.fillStyle = rgbStr(beadCol, 0.95);
+        oCtx.beginPath();
+        for (let offset = 0; offset <= midIdx - 6; offset += 8) {
+          const leftIdx = midIdx - offset;
+          const rightIdx = midIdx + offset;
+          const drawPair = (idx: number) => {
+            const [ux, uy] = upperArc[idx];
+            const [lx, ly] = lowerArc[idx];
+            oCtx.moveTo(ux + beadR, uy);
+            oCtx.arc(ux, uy, beadR, 0, Math.PI * 2);
+            oCtx.moveTo(lx + beadR, ly);
+            oCtx.arc(lx, ly, beadR, 0, Math.PI * 2);
+          };
+          drawPair(leftIdx);
+          if (rightIdx !== leftIdx) drawPair(rightIdx);
         }
+        oCtx.fill();
       }
     }
   }

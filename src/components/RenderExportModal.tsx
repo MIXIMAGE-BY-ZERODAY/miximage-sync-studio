@@ -888,6 +888,12 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
             <span>ขนาด: {outW}×{outH} px</span>
             <span>FPS: {renderFps}</span>
             <span>คลื่น: {showWaveform ? style : 'ไม่ใส่ (ปิด)'}</span>
+            {showWaveform && (
+              <span>
+                กว้าง×สูง: {Math.round((waveformLayout.scaleX ?? waveformLayout.scale) * 100)}%×
+                {Math.round((waveformLayout.scaleY ?? waveformLayout.scale) * 100)}%
+              </span>
+            )}
             <span>เริ่ม: {formatTime(clampedStartTime)}</span>
             <span>ความยาว: {formatTime(selectedDuration)}</span>
             <span>เบส: {bassIntensity > 0 ? `${bassIntensity.toFixed(1)}x` : 'ไม่ใส่ (ปิดสั่น)'}</span>

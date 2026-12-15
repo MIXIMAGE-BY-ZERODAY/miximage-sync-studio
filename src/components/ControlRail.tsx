@@ -955,26 +955,63 @@ export const ControlRail = React.memo<ControlRailProps>(({
 
           <div className="flex flex-col gap-0.5">
             <div className="flex items-center justify-between text-[11px]">
-              <label htmlFor="wf-scale" className="text-engraved-sub font-semibold">
-                ขนาดคลื่น
+              <label htmlFor="wf-scale-x" className="text-engraved-sub font-semibold">
+                ความกว้างคลื่น
               </label>
               <span className="font-mono tabular-nums font-bold text-engraved">
-                {waveformLayout.scale.toFixed(2)}x
+                {Math.round((waveformLayout.scaleX ?? waveformLayout.scale) * 100)}%
               </span>
             </div>
             <input
-              id="wf-scale"
+              id="wf-scale-x"
               type="range"
-              min={0.4}
+              min={0.3}
               max={2.0}
               step={0.05}
-              value={waveformLayout.scale}
-              onChange={(e) => updateLayout({ scale: parseFloat(e.target.value) })}
+              value={waveformLayout.scaleX ?? waveformLayout.scale}
+              onChange={(e) => {
+                const nextX = parseFloat(e.target.value);
+                const curY = waveformLayout.scaleY ?? waveformLayout.scale;
+                updateLayout({
+                  scaleX: nextX,
+                  scaleY: curY,
+                  scale: Number(((nextX + curY) / 2).toFixed(2)),
+                });
+              }}
               className="w-full h-1.5 bg-slate-500/45 rounded-lg appearance-none cursor-pointer accent-slate-900"
             />
           </div>
 
           <div className="flex flex-col gap-0.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <label htmlFor="wf-scale-y" className="text-engraved-sub font-semibold">
+                ความสูงคลื่น
+              </label>
+              <span className="font-mono tabular-nums font-bold text-engraved">
+                {Math.round((waveformLayout.scaleY ?? waveformLayout.scale) * 100)}%
+              </span>
+            </div>
+            <input
+              id="wf-scale-y"
+              type="range"
+              min={0.3}
+              max={2.5}
+              step={0.05}
+              value={waveformLayout.scaleY ?? waveformLayout.scale}
+              onChange={(e) => {
+                const nextY = parseFloat(e.target.value);
+                const curX = waveformLayout.scaleX ?? waveformLayout.scale;
+                updateLayout({
+                  scaleX: curX,
+                  scaleY: nextY,
+                  scale: Number(((curX + nextY) / 2).toFixed(2)),
+                });
+              }}
+              className="w-full h-1.5 bg-slate-500/45 rounded-lg appearance-none cursor-pointer accent-slate-900"
+            />
+          </div>
+
+          <div className="flex flex-col gap-0.5 col-span-2">
             <div className="flex items-center justify-between text-[11px]">
               <label htmlFor="wf-opacity" className="text-engraved-sub font-semibold">
                 ความโปร่งใส

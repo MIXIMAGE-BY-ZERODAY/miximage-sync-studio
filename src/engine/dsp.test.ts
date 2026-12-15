@@ -25,7 +25,7 @@ import {
   rgbToHex,
 } from './presets';
 import { mapTimelineToVideoTime } from './videoLoop';
-import { renderStudioFrame } from './renderer';
+import { buildSymmetricSmoothProfile, renderStudioFrame } from './renderer';
 import {
   generateCloudRenderYaml,
   generateRenderEnginePy,
@@ -84,6 +84,8 @@ test('WaveformLayoutConfig defaults and clamping enforce valid ranges', () => {
   const def = getDefaultWaveformLayout('bars_3d');
   assert.equal(def.posX, 0.5);
   assert.equal(def.posY, 0.82);
+  assert.equal(def.scaleX, 1.0);
+  assert.equal(def.scaleY, 1.0);
 
   const clamped = clampWaveformLayout({
     posX: -0.5,
@@ -94,7 +96,40 @@ test('WaveformLayoutConfig defaults and clamping enforce valid ranges', () => {
   assert.equal(clamped.posX, 0.1);
   assert.equal(clamped.posY, 0.9);
   assert.equal(clamped.scale, 2.0);
+  assert.equal(clamped.scaleX, 2.0);
+  assert.equal(clamped.scaleY, 2.0);
   assert.equal(clamped.opacity, 0.0);
+
+  const independent = clampWaveformLayout({
+    posX: 0.5,
+    posY: 0.5,
+    scale: 1.0,
+    scaleX: 0.1,
+    scaleY: 3.5,
+    opacity: 0.8,
+  });
+  assert.equal(independent.scaleX, 0.3);
+  assert.equal(independent.scaleY, 2.5);
+});
+
+test('buildSymmetricSmoothProfile guarantees exact left-right symmetry and smoothness', () => {
+  const spikySpec = new Float32Array(64);
+  for (let i = 0; i < 64; i++) {
+    spikySpec[i] = i % 3 === 0 ? 0.95 : 0.15;
+  }
+
+  for (const count of [31, 35, 84, 97]) {
+    const profile = buildSymmetricSmoothProfile(spikySpec, count, { smoothPasses: 4 });
+    assert.equal(profile.length, count);
+    for (let i = 0; i < count; i++) {
+      assert.equal(
+        profile[i],
+        profile[count - 1 - i],
+        `Expected exact mirror symmetry at index ${i} for count=${count}`
+      );
+      assert.ok(Number.isFinite(profile[i]) && profile[i] >= 0);
+    }
+  }
 });
 
 test('Bass-Sync bandpass (20Hz-150Hz) reacts strongly to 60Hz sub-bass and ignores 4kHz tone', () => {
@@ -315,7 +350,7 @@ test('renderStudioFrame executes without errors across all 20 styles (including 
         'cyberpunk',
         1.0,
         12,
-        getDefaultWaveformLayout(style.key),
+        { ...getDefaultWaveformLayout(style.key), scaleX: 1.55, scaleY: 0.7 },
         0.5
       );
     }, `renderStudioFrame threw on style ${style.key}`);
