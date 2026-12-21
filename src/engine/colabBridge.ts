@@ -357,6 +357,7 @@ export async function renderVideoOnColab(options: {
 
   // 3. Poll status until done (resilient to transient tunnel blips; falls back on Colab disconnect)
   let consecutiveNetworkFailures = 0;
+  let finishedFileSize = 0;
   try {
     while (true) {
       if (signal?.aborted) throw new Error('RENDER_ABORTED');
@@ -404,6 +405,7 @@ export async function renderVideoOnColab(options: {
         totalFrames?: number;
         renderFps?: number;
         etaSec?: number;
+        fileSize?: number;
         message?: string;
         error?: string;
         gpu?: string;
@@ -420,8 +422,9 @@ export async function renderVideoOnColab(options: {
         throw new Error('RENDER_ABORTED');
       }
 
+      const renderPct = Math.min(89, Math.max(5, Math.round((st.progress ?? 5) * 0.9)));
       onProgress({
-        pct: Math.min(97, Math.max(5, Math.round(st.progress ?? 5))),
+        pct: renderPct,
         frame: st.frame ?? 0,
         totalFrames: st.totalFrames ?? Math.max(1, Math.round(payload.durationSec * payload.fps)),
         renderFps: st.renderFps ?? 0,
@@ -432,71 +435,130 @@ export async function renderVideoOnColab(options: {
       });
 
       if (st.status === 'done') {
+        finishedFileSize = Number(st.fileSize || 0);
         break;
       }
 
       await waitMs(750, signal);
     }
 
-    // 4. Download rendered MP4 blob from Colab
-    onProgress({
-      pct: 98,
-      frame: Math.max(1, Math.round(payload.durationSec * payload.fps)),
-      totalFrames: Math.max(1, Math.round(payload.durationSec * payload.fps)),
-      renderFps: 0,
-      etaSec: 0,
-      message: `เรนเดอร์บน ${health.gpu} เสร็จแล้ว — กำลังรับไฟล์ .MP4 กลับเข้าเครื่อง...`,
-      gpu: health.gpu,
-      encoder: health.encoder,
-    });
-
-    const dlRes = await fetch(`${baseUrl}/render/result/${encodeURIComponent(jobId)}`, {
-      method: 'GET',
-      mode: 'cors',
-      signal,
-    });
-    if (!dlRes.ok) {
-      throw new ColabUnavailableError(`ดึงไฟล์ MP4 จาก Colab ไม่สำเร็จ (HTTP ${dlRes.status})`);
-    }
-
-    const totalBytes = Number(dlRes.headers.get('content-length') || '0');
+    // 4. Download rendered MP4 via parallel 8MB chunks with auto-retry (eliminates Cloudflare Tunnel 98% stalls)
+    const totalFramesEst = Math.max(1, Math.round(payload.durationSec * payload.fps));
+    const CHUNK_SIZE = 8 * 1024 * 1024;
     let blob: Blob;
-    if (dlRes.body && typeof dlRes.body.getReader === 'function') {
-      const reader = dlRes.body.getReader();
-      const chunks: BlobPart[] = [];
-      let received = 0;
-      let lastReport = performance.now();
-      while (true) {
-        if (signal?.aborted) {
-          reader.cancel().catch(() => {});
-          throw new Error('RENDER_ABORTED');
-        }
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          received += value.byteLength;
-          const now = performance.now();
-          if (now - lastReport > 250) {
-            lastReport = now;
-            const recMb = (received / (1024 * 1024)).toFixed(1);
-            const totText = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : ' MB';
-            const dlPct = totalBytes > 0 ? Math.min(99, 98 + Math.floor((received / totalBytes) * 1.9)) : 99;
+
+    if (finishedFileSize > 0) {
+      const totalMb = (finishedFileSize / (1024 * 1024)).toFixed(1);
+      onProgress({
+        pct: 90,
+        frame: totalFramesEst,
+        totalFrames: totalFramesEst,
+        renderFps: 0,
+        etaSec: 0,
+        message: `เรนเดอร์เสร็จแล้ว! กำลังรับไฟล์ .MP4 (0.0 / ${totalMb} MB)...`,
+        gpu: health.gpu,
+        encoder: health.encoder,
+      });
+
+      const numChunks = Math.ceil(finishedFileSize / CHUNK_SIZE);
+      const parts: ArrayBuffer[] = new Array(numChunks);
+      let downloadedBytes = 0;
+      let nextIdx = 0;
+
+      const downloadOneChunk = async (idx: number): Promise<void> => {
+        const offset = idx * CHUNK_SIZE;
+        const length = Math.min(CHUNK_SIZE, finishedFileSize - offset);
+        const url = `${baseUrl}/render/chunk/${encodeURIComponent(jobId)}?offset=${offset}&length=${length}`;
+
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          if (signal?.aborted) throw new Error('RENDER_ABORTED');
+          const chunkCtrl = new AbortController();
+          const onParentAbort = () => chunkCtrl.abort();
+          signal?.addEventListener('abort', onParentAbort, { once: true });
+          const timer = setTimeout(() => chunkCtrl.abort(), 35_000);
+          try {
+            const res = await fetch(url, {
+              method: 'GET',
+              mode: 'cors',
+              cache: 'no-store',
+              signal: chunkCtrl.signal,
+            });
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            const buf = await res.arrayBuffer();
+            if (buf.byteLength !== length) {
+              throw new Error(`ขนาดชิ้นข้อมูลไม่ครบ (${buf.byteLength}/${length})`);
+            }
+            parts[idx] = buf;
+            downloadedBytes += buf.byteLength;
+            const dlRatio = Math.min(1, downloadedBytes / finishedFileSize);
+            const dlPct = Math.min(99, 90 + Math.floor(dlRatio * 9));
+            const recMb = (downloadedBytes / (1024 * 1024)).toFixed(1);
             onProgress({
               pct: dlPct,
-              frame: Math.max(1, Math.round(payload.durationSec * payload.fps)),
-              totalFrames: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+              frame: totalFramesEst,
+              totalFrames: totalFramesEst,
               renderFps: 0,
               etaSec: 0,
-              message: `เรนเดอร์เสร็จแล้ว — กำลังรับไฟล์ .MP4 (${recMb}${totText})...`,
+              message: `เรนเดอร์เสร็จแล้ว — กำลังรับไฟล์ .MP4 (${recMb} / ${totalMb} MB)...`,
               gpu: health.gpu,
               encoder: health.encoder,
             });
+            return;
+          } catch (err) {
+            if (signal?.aborted) throw new Error('RENDER_ABORTED');
+            lastErr = err;
+            if (attempt < 3) {
+              await waitMs(800 * attempt, signal);
+            }
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onParentAbort);
           }
         }
-      }
-      blob = new Blob(chunks, { type: 'video/mp4' });
+        throw new ColabUnavailableError(
+          `รับไฟล์ MP4 จาก Colab ไม่สำเร็จ (${lastErr instanceof Error ? lastErr.message : 'network error'})`
+        );
+      };
+
+      const concurrency = Math.min(3, numChunks);
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= numChunks) return;
+          await downloadOneChunk(idx);
+        }
+      });
+      await Promise.all(workers);
+      blob = new Blob(parts, { type: 'video/mp4' });
+
+      // Best-effort cleanup notification to Colab
+      fetch(`${baseUrl}/render/ack/${encodeURIComponent(jobId)}`, {
+        method: 'POST',
+        mode: 'cors',
+      }).catch(() => {});
     } else {
+      onProgress({
+        pct: 92,
+        frame: totalFramesEst,
+        totalFrames: totalFramesEst,
+        renderFps: 0,
+        etaSec: 0,
+        message: `เรนเดอร์บน ${health.gpu} เสร็จแล้ว — กำลังรับไฟล์ .MP4 กลับเข้าเครื่อง...`,
+        gpu: health.gpu,
+        encoder: health.encoder,
+      });
+
+      const dlRes = await fetch(`${baseUrl}/render/result/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        mode: 'cors',
+        signal,
+      });
+      if (!dlRes.ok) {
+        throw new ColabUnavailableError(`ดึงไฟล์ MP4 จาก Colab ไม่สำเร็จ (HTTP ${dlRes.status})`);
+      }
       blob = await dlRes.blob();
     }
 
@@ -543,9 +605,9 @@ import cv2
 import librosa
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 try:
     import torch
@@ -1016,9 +1078,12 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
             "-map", "0:v:0", "-map", "1:a:0",
         ]
         if VIDEO_ENCODER == "h264_nvenc":
+            is_hi_px = (w * h) > 1_300_000
+            target_br = "6M" if is_hi_px else "4.5M"
+            max_br = "9M" if is_hi_px else "7M"
             ffmpeg_cmd += [
                 "-c:v", "h264_nvenc", "-preset", "p2", "-tune", "hq",
-                "-rc", "vbr", "-cq", "20", "-b:v", "6M", "-maxrate", "10M", "-bufsize", "16M",
+                "-rc", "vbr", "-cq", "21", "-b:v", target_br, "-maxrate", max_br, "-bufsize", "14M",
                 "-pix_fmt", "yuv420p",
             ]
         else:
@@ -1200,10 +1265,13 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
         if rc != 0 or not os.path.exists(out_mp4):
             raise RuntimeError(f"FFmpeg จบการทำงานผิดพลาด (code={rc})")
 
+        file_size = os.path.getsize(out_mp4)
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "done"
             JOBS[job_id]["progress"] = 100
             JOBS[job_id]["output_path"] = out_mp4
+            JOBS[job_id]["fileSize"] = file_size
+            JOBS[job_id]["finishedAt"] = time.time()
             JOBS[job_id]["message"] = f"เรนเดอร์เสร็จแล้วบน {GPU_NAME}!"
     except Exception as exc:
         if writer_q is not None:
@@ -1266,6 +1334,8 @@ async def start_render(
             "totalFrames": 0,
             "renderFps": 0,
             "etaSec": 0,
+            "fileSize": 0,
+            "finishedAt": 0.0,
             "message": "รับไฟล์เข้าคิว Colab GPU แล้ว...",
             "error": None,
             "gpu": GPU_NAME,
@@ -1298,6 +1368,7 @@ def get_status(job_id: str):
             "totalFrames": job["totalFrames"],
             "renderFps": job["renderFps"],
             "etaSec": job["etaSec"],
+            "fileSize": job.get("fileSize", 0),
             "message": job["message"],
             "error": job["error"],
             "gpu": job["gpu"],
@@ -1321,6 +1392,51 @@ def _cleanup_job(job_id: str, work_dir: str):
         JOBS.pop(job_id, None)
 
 
+def _cleanup_expired_jobs(ttl_sec=900.0):
+    now = time.time()
+    expired = []
+    with JOBS_LOCK:
+        for jid, j in list(JOBS.items()):
+            fin = j.get("finishedAt", 0.0)
+            if fin > 0 and (now - fin) > ttl_sec:
+                expired.append((jid, j["work_dir"]))
+                JOBS.pop(jid, None)
+    for _, wd in expired:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+@app.get("/render/chunk/{job_id}")
+def get_chunk(
+    job_id: str,
+    offset: int = Query(0, ge=0),
+    length: int = Query(8 * 1024 * 1024, ge=1, le=16 * 1024 * 1024),
+):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["status"] != "done" or not job["output_path"]:
+            raise HTTPException(status_code=404, detail="Rendered file not ready")
+        out_mp4 = job["output_path"]
+        job["finishedAt"] = time.time()
+    if not os.path.exists(out_mp4):
+        raise HTTPException(status_code=404, detail="Rendered file missing")
+    with open(out_mp4, "rb") as f:
+        f.seek(offset)
+        data = f.read(length)
+    return Response(content=data, media_type="application/octet-stream")
+
+
+@app.post("/render/ack/{job_id}")
+def ack_job(job_id: str, background_tasks: BackgroundTasks):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return {"ok": True}
+        work_dir = job["work_dir"]
+    background_tasks.add_task(_cleanup_job, job_id, work_dir)
+    background_tasks.add_task(_cleanup_expired_jobs)
+    return {"ok": True}
+
+
 @app.get("/render/result/{job_id}")
 def get_result(job_id: str, background_tasks: BackgroundTasks):
     with JOBS_LOCK:
@@ -1328,8 +1444,7 @@ def get_result(job_id: str, background_tasks: BackgroundTasks):
         if not job or job["status"] != "done" or not job["output_path"]:
             raise HTTPException(status_code=404, detail="Rendered file not ready")
         out_mp4 = job["output_path"]
-        work_dir = job["work_dir"]
-    background_tasks.add_task(_cleanup_job, job_id, work_dir)
+    background_tasks.add_task(_cleanup_expired_jobs)
     return FileResponse(out_mp4, media_type="video/mp4", filename="miximage_colab_render.mp4")
 `;
 }

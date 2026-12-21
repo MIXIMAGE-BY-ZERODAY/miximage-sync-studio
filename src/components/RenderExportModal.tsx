@@ -592,7 +592,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
             signal: controller.signal,
             onProgress: (info) => {
               setProgressPct(info.pct);
-              if (info.pct >= 97) {
+              if (info.pct >= 90) {
                 setStatusText(`☁️ ${info.message}`);
                 return;
               }
