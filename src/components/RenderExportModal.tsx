@@ -149,6 +149,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   const [colabHealth, setColabHealth] = useState<ColabHealthStatus | null>(null);
   const [isCheckingColab, setIsCheckingColab] = useState(false);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const [colabDirectUrl, setColabDirectUrl] = useState<string | null>(null);
   const [status, setStatus] = useState<RenderStatus>('idle');
   const [progressPct, setProgressPct] = useState(0);
   const [statusText, setStatusText] = useState('');
@@ -277,6 +278,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
     setStatusText('');
     setErrorMsg(null);
     setFallbackNotice(null);
+    setColabDirectUrl(null);
     setDriveSavedName(null);
     setDriveSaveError(null);
     setOverwriteCandidate(null);
@@ -547,6 +549,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
       setVideoFormat(null);
       setErrorMsg(null);
       setFallbackNotice(null);
+      setColabDirectUrl(null);
       setStatus('rendering');
       setProgressPct(0);
       setStatusText('กำลังเตรียมข้อมูลคลื่นความถี่เบสและตัวเข้ารหัส MP4...');
@@ -592,6 +595,9 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
             signal: controller.signal,
             onProgress: (info) => {
               setProgressPct(info.pct);
+              if (info.directDownloadUrl) {
+                setColabDirectUrl(info.directDownloadUrl);
+              }
               if (info.pct >= 90) {
                 setStatusText(`☁️ ${info.message}`);
                 return;
@@ -1268,6 +1274,21 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
+              {isBusy && colabDirectUrl && (
+                <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-engraved-sub">
+                  <span>เรนเดอร์เสร็จบน Colab แล้ว — หากรับไฟล์ช้าสามารถกดโหลดตรงได้เลย:</span>
+                  <a
+                    href={colabDirectUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    download={getOutputFileName('mp4')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg metal-btn-3d text-engraved font-bold shrink-0"
+                  >
+                    <Download className="w-3 h-3" aria-hidden="true" />
+                    <span>โหลดตรง .MP4</span>
+                  </a>
+                </div>
+              )}
             </div>
           )}
 

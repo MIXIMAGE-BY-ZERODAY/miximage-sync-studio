@@ -36,6 +36,7 @@ export interface ColabRenderProgress {
   message: string;
   gpu: string;
   encoder: string;
+  directDownloadUrl?: string;
 }
 
 export interface ColabRenderJobPayload {
@@ -442,9 +443,10 @@ export async function renderVideoOnColab(options: {
       await waitMs(750, signal);
     }
 
-    // 4. Download rendered MP4 via parallel 8MB chunks with auto-retry (eliminates Cloudflare Tunnel 98% stalls)
+    // 4. Download rendered MP4 via 2MB streaming chunks with auto-retry + direct-link escape hatch
     const totalFramesEst = Math.max(1, Math.round(payload.durationSec * payload.fps));
-    const CHUNK_SIZE = 8 * 1024 * 1024;
+    const directDownloadUrl = `${baseUrl}/render/result/${encodeURIComponent(jobId)}`;
+    const CHUNK_SIZE = 2 * 1024 * 1024;
     let blob: Blob;
 
     if (finishedFileSize > 0) {
@@ -458,12 +460,36 @@ export async function renderVideoOnColab(options: {
         message: `เรนเดอร์เสร็จแล้ว! กำลังรับไฟล์ .MP4 (0.0 / ${totalMb} MB)...`,
         gpu: health.gpu,
         encoder: health.encoder,
+        directDownloadUrl,
       });
 
       const numChunks = Math.ceil(finishedFileSize / CHUNK_SIZE);
-      const parts: ArrayBuffer[] = new Array(numChunks);
-      let downloadedBytes = 0;
+      const parts: Uint8Array[] = new Array(numChunks);
+      const chunkProgress = new Float64Array(numChunks);
       let nextIdx = 0;
+      let lastReportAt = 0;
+
+      const emitDlProgress = (force = false) => {
+        const now = performance.now();
+        if (!force && now - lastReportAt < 250) return;
+        lastReportAt = now;
+        let sum = 0;
+        for (let i = 0; i < numChunks; i++) sum += chunkProgress[i];
+        const dlRatio = Math.min(1, sum / finishedFileSize);
+        const dlPct = Math.min(99, 90 + Math.floor(dlRatio * 9));
+        const recMb = (sum / (1024 * 1024)).toFixed(1);
+        onProgress({
+          pct: dlPct,
+          frame: totalFramesEst,
+          totalFrames: totalFramesEst,
+          renderFps: 0,
+          etaSec: 0,
+          message: `เรนเดอร์เสร็จแล้ว — กำลังรับไฟล์ .MP4 (${recMb} / ${totalMb} MB)...`,
+          gpu: health.gpu,
+          encoder: health.encoder,
+          directDownloadUrl,
+        });
+      };
 
       const downloadOneChunk = async (idx: number): Promise<void> => {
         const offset = idx * CHUNK_SIZE;
@@ -471,12 +497,13 @@ export async function renderVideoOnColab(options: {
         const url = `${baseUrl}/render/chunk/${encodeURIComponent(jobId)}?offset=${offset}&length=${length}`;
 
         let lastErr: unknown = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
+        for (let attempt = 1; attempt <= 4; attempt++) {
           if (signal?.aborted) throw new Error('RENDER_ABORTED');
+          chunkProgress[idx] = 0;
           const chunkCtrl = new AbortController();
           const onParentAbort = () => chunkCtrl.abort();
           signal?.addEventListener('abort', onParentAbort, { once: true });
-          const timer = setTimeout(() => chunkCtrl.abort(), 35_000);
+          const timer = setTimeout(() => chunkCtrl.abort(), 60_000);
           try {
             const res = await fetch(url, {
               method: 'GET',
@@ -487,30 +514,45 @@ export async function renderVideoOnColab(options: {
             if (!res.ok) {
               throw new Error(`HTTP ${res.status}`);
             }
-            const buf = await res.arrayBuffer();
-            if (buf.byteLength !== length) {
-              throw new Error(`ขนาดชิ้นข้อมูลไม่ครบ (${buf.byteLength}/${length})`);
+
+            let merged: Uint8Array;
+            if (res.body && typeof res.body.getReader === 'function') {
+              const reader = res.body.getReader();
+              merged = new Uint8Array(length);
+              let pos = 0;
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                  if (pos + value.byteLength > length) {
+                    throw new Error('ขนาดข้อมูลเกินกว่าที่ร้องขอ');
+                  }
+                  merged.set(value, pos);
+                  pos += value.byteLength;
+                  chunkProgress[idx] = pos;
+                  emitDlProgress(false);
+                }
+              }
+              if (pos !== length) {
+                throw new Error(`รับข้อมูลไม่ครบ (${pos}/${length})`);
+              }
+            } else {
+              const buf = new Uint8Array(await res.arrayBuffer());
+              if (buf.byteLength !== length) {
+                throw new Error(`รับข้อมูลไม่ครบ (${buf.byteLength}/${length})`);
+              }
+              merged = buf;
+              chunkProgress[idx] = length;
             }
-            parts[idx] = buf;
-            downloadedBytes += buf.byteLength;
-            const dlRatio = Math.min(1, downloadedBytes / finishedFileSize);
-            const dlPct = Math.min(99, 90 + Math.floor(dlRatio * 9));
-            const recMb = (downloadedBytes / (1024 * 1024)).toFixed(1);
-            onProgress({
-              pct: dlPct,
-              frame: totalFramesEst,
-              totalFrames: totalFramesEst,
-              renderFps: 0,
-              etaSec: 0,
-              message: `เรนเดอร์เสร็จแล้ว — กำลังรับไฟล์ .MP4 (${recMb} / ${totalMb} MB)...`,
-              gpu: health.gpu,
-              encoder: health.encoder,
-            });
+
+            parts[idx] = merged;
+            emitDlProgress(true);
             return;
           } catch (err) {
             if (signal?.aborted) throw new Error('RENDER_ABORTED');
+            chunkProgress[idx] = 0;
             lastErr = err;
-            if (attempt < 3) {
+            if (attempt < 4) {
               await waitMs(800 * attempt, signal);
             }
           } finally {
@@ -523,7 +565,7 @@ export async function renderVideoOnColab(options: {
         );
       };
 
-      const concurrency = Math.min(3, numChunks);
+      const concurrency = Math.min(2, numChunks);
       const workers = Array.from({ length: concurrency }, async () => {
         while (true) {
           const idx = nextIdx++;
@@ -532,9 +574,8 @@ export async function renderVideoOnColab(options: {
         }
       });
       await Promise.all(workers);
-      blob = new Blob(parts, { type: 'video/mp4' });
+      blob = new Blob(parts as BlobPart[], { type: 'video/mp4' });
 
-      // Best-effort cleanup notification to Colab
       fetch(`${baseUrl}/render/ack/${encodeURIComponent(jobId)}`, {
         method: 'POST',
         mode: 'cors',
@@ -549,9 +590,10 @@ export async function renderVideoOnColab(options: {
         message: `เรนเดอร์บน ${health.gpu} เสร็จแล้ว — กำลังรับไฟล์ .MP4 กลับเข้าเครื่อง...`,
         gpu: health.gpu,
         encoder: health.encoder,
+        directDownloadUrl,
       });
 
-      const dlRes = await fetch(`${baseUrl}/render/result/${encodeURIComponent(jobId)}`, {
+      const dlRes = await fetch(directDownloadUrl, {
         method: 'GET',
         mode: 'cors',
         signal,
@@ -824,10 +866,10 @@ def prepare_waveform_plan(w, h, cfg):
     sf = min(w, h) / 1080.0
     max_hh = wf_h * 0.175
 
-    # Compute tight vertical ROI band so CPU only draws/clears ~35% of the frame!
-    pad_y = int(math.ceil(max_hh * 1.45 + 32 * sf))
-    roi_y0 = max(0, ay - pad_y)
-    roi_y1 = min(h, ay + pad_y)
+    # Compute tight vertical ROI band with generous bloom margin so GPU glow stays local (~35-45% of frame)
+    pad_y = int(math.ceil(max_hh * 1.65 + 64 * sf))
+    roi_y0 = max(0, ((ay - pad_y) // 2) * 2)
+    roi_y1 = min(h, ((ay + pad_y + 1) // 2) * 2)
     if roi_y1 - roi_y0 < 16:
         roi_y0, roi_y1 = 0, h
     local_ay = ay - roi_y0
@@ -1024,8 +1066,8 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
             JOBS[job_id]["message"] = f"กำลังวิเคราะห์เสียงบน {GPU_NAME}..."
             JOBS[job_id]["progress"] = 6
 
-        w = int(cfg.get("width", 1920))
-        h = int(cfg.get("height", 1080))
+        w = max(2, (int(cfg.get("width", 1920)) // 2) * 2)
+        h = max(2, (int(cfg.get("height", 1080)) // 2) * 2)
         fps = int(cfg.get("fps", 60))
         duration_sec = float(cfg.get("durationSec", 16.0))
         fit_mode = str(cfg.get("fitMode", "cover"))
@@ -1069,26 +1111,29 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
             mode_tag = "CUDA+NVENC" if (HAS_CUDA and VIDEO_ENCODER == "h264_nvenc") else ("CUDA+x264" if HAS_CUDA else VIDEO_ENCODER)
             JOBS[job_id]["message"] = f"กำลังเรนเดอร์ Turbo ({mode_tag}) บน {GPU_NAME}..."
 
+        use_cuda_batch = HAS_CUDA and torch is not None
+        input_pix_fmt = "nv12" if use_cuda_batch else "bgr24"
+
         ffmpeg_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo",
-            "-s", f"{w}x{h}", "-pix_fmt", "bgr24", "-r", str(fps),
+            "-s", f"{w}x{h}", "-pix_fmt", input_pix_fmt, "-r", str(fps),
             "-i", "-",
             "-i", audio_path,
             "-map", "0:v:0", "-map", "1:a:0",
         ]
         if VIDEO_ENCODER == "h264_nvenc":
             is_hi_px = (w * h) > 1_300_000
-            target_br = "6M" if is_hi_px else "4.5M"
-            max_br = "9M" if is_hi_px else "7M"
+            target_br = "5M" if is_hi_px else "3.5M"
+            max_br = "8M" if is_hi_px else "5.5M"
             ffmpeg_cmd += [
-                "-c:v", "h264_nvenc", "-preset", "p2", "-tune", "hq",
-                "-rc", "vbr", "-cq", "21", "-b:v", target_br, "-maxrate", max_br, "-bufsize", "14M",
+                "-c:v", "h264_nvenc", "-preset", "p1",
+                "-rc", "vbr", "-cq", "23", "-b:v", target_br, "-maxrate", max_br, "-bufsize", "10M",
                 "-pix_fmt", "yuv420p",
             ]
         else:
             ffmpeg_cmd += [
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                 "-threads", "0", "-pix_fmt", "yuv420p",
             ]
         ffmpeg_cmd += ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", out_mp4]
@@ -1138,23 +1183,20 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
                 return int(round(pos if pos <= (n_loop - 1) else cycle - pos))
             return int(scaled_idx) % n_loop
 
-        # Choose batch size safely for VRAM (24 frames @ 1080p FP16 uses ~1.5-2.5 GB VRAM -> fits T4/L4/G4/A100)
+        # Choose batch size safely for VRAM (24 frames @ 1080p FP16 uses ~1.2 GB VRAM -> fits T4/L4/G4/A100)
         batch_size = 24 if (w * h <= 1920 * 1080) else 12
         max_workers = min(8, max(2, os.cpu_count() or 4))
 
         # Pre-upload static base image to GPU VRAM once
-        use_cuda_batch = HAS_CUDA and torch is not None
         base_gpu = None
-        ov_gpu = None
         if use_cuda_batch:
             device = torch.device("cuda")
             if n_loop == 0:
                 base_gpu = torch.from_numpy(base_img).to(device=device, dtype=torch.float16).permute(2, 0, 1).unsqueeze(0).contiguous()
-            ov_gpu = torch.zeros((batch_size, 3, h, w), device=device, dtype=torch.float16)
 
-        ry0, ry1 = plan["roi_y0"], plan["roi_y1"]
-        small_w, small_h = max(64, w // 4), max(64, h // 4)
-        tiny_w, tiny_h = max(32, w // 10), max(32, h // 10)
+        ry0, ry1, rh = plan["roi_y0"], plan["roi_y1"], plan["roi_h"]
+        roi_sw, roi_sh = max(64, w // 4), max(16, rh // 4)
+        roi_tw, roi_th = max(32, w // 10), max(8, rh // 10)
         opacity = plan["opacity"]
         show_wf = plan["show"]
 
@@ -1214,21 +1256,36 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
                             out_t = src_t.clone()
 
                         if show_wf and roi_stack is not None:
-                            ov_slice = ov_gpu[:cur_b]
-                            ov_slice.zero_()
                             roi_t = torch.from_numpy(roi_stack).to(device=device, dtype=torch.float16, non_blocking=True).permute(0, 3, 1, 2)
-                            ov_slice[:, :, ry0:ry1, :] = roi_t
                             med = F.interpolate(
-                                F.interpolate(ov_slice, size=(small_h, small_w), mode="bilinear", align_corners=False),
-                                size=(h, w), mode="bilinear", align_corners=False,
+                                F.interpolate(roi_t, size=(roi_sh, roi_sw), mode="bilinear", align_corners=False),
+                                size=(rh, w), mode="bilinear", align_corners=False,
                             )
                             wide = F.interpolate(
-                                F.interpolate(med, size=(tiny_h, tiny_w), mode="bilinear", align_corners=False),
-                                size=(h, w), mode="bilinear", align_corners=False,
+                                F.interpolate(med, size=(roi_th, roi_tw), mode="bilinear", align_corners=False),
+                                size=(rh, w), mode="bilinear", align_corners=False,
                             )
-                            out_t = out_t + ov_slice * (0.90 * opacity) + med * (0.58 * opacity) + wide * (0.72 * opacity)
+                            out_t[:, :, ry0:ry1, :] = (
+                                out_t[:, :, ry0:ry1, :]
+                                + roi_t * (0.90 * opacity)
+                                + med * (0.58 * opacity)
+                                + wide * (0.72 * opacity)
+                            )
 
-                        out_u8 = torch.clamp(out_t, 0.0, 255.0).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
+                        # Direct GPU BGR -> NV12 (BT.601 TV range): cuts GPU->CPU & pipe I/O by 50% and eliminates CPU swscale!
+                        out_t = torch.clamp(out_t, 0.0, 255.0)
+                        b_ch = out_t[:, 0, :, :]
+                        g_ch = out_t[:, 1, :, :]
+                        r_ch = out_t[:, 2, :, :]
+                        y_pl = torch.clamp(0.256788 * r_ch + 0.504129 * g_ch + 0.097906 * b_ch + 16.0, 16.0, 235.0).to(torch.uint8)
+                        half_t = F.avg_pool2d(out_t, 2, 2)
+                        b2 = half_t[:, 0, :, :]
+                        g2 = half_t[:, 1, :, :]
+                        r2 = half_t[:, 2, :, :]
+                        u_pl = torch.clamp(-0.148223 * r2 - 0.290993 * g2 + 0.439216 * b2 + 128.0, 16.0, 240.0).to(torch.uint8)
+                        v_pl = torch.clamp(0.439216 * r2 - 0.367788 * g2 - 0.071427 * b2 + 128.0, 16.0, 240.0).to(torch.uint8)
+                        uv_pl = torch.stack((u_pl, v_pl), dim=-1).reshape(cur_b, h // 2, w)
+                        out_u8 = torch.cat((y_pl, uv_pl), dim=1).contiguous().cpu().numpy()
                 else:
                     def _cpu_one(k):
                         fi = frame_ids[k]
@@ -1475,9 +1532,9 @@ export function generateColabNotebookJson(): string {
     ').start()\n',
     'time.sleep(2)\n',
     '\n',
-    '# Open public HTTPS Cloudflare Quick Tunnel (free, no signup required)\n',
+    '# Open public HTTPS Cloudflare Quick Tunnel over TCP HTTP/2 (avoids Colab UDP/QUIC stalls on large MP4 downloads)\n',
     'tunnel_proc = subprocess.Popen(\n',
-    '    ["cloudflared", "tunnel", "--url", "http://127.0.0.1:8787", "--no-autoupdate"],\n',
+    '    ["cloudflared", "tunnel", "--protocol", "http2", "--url", "http://127.0.0.1:8787", "--no-autoupdate"],\n',
     '    stdout=subprocess.PIPE,\n',
     '    stderr=subprocess.STDOUT,\n',
     '    text=True,\n',

@@ -53,6 +53,7 @@ test('generateColabServerPython includes async job endpoints and NVENC -> libx26
   assert.ok(py.includes('/render/result/'));
   assert.ok(py.includes('/render/cancel/'));
   assert.ok(py.includes('torch.inference_mode()'));
+  assert.ok(py.includes('"nv12"'));
   assert.ok(py.includes('h264_nvenc'));
   assert.ok(py.includes('libx264'));
   assert.ok(py.includes('CORSMiddleware'));
