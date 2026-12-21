@@ -592,6 +592,10 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
             signal: controller.signal,
             onProgress: (info) => {
               setProgressPct(info.pct);
+              if (info.pct >= 97) {
+                setStatusText(`☁️ ${info.message}`);
+                return;
+              }
               const speedPart =
                 info.renderFps > 0
                   ? ` · ${info.renderFps.toFixed(0)} fps${

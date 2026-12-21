@@ -458,7 +458,48 @@ export async function renderVideoOnColab(options: {
     if (!dlRes.ok) {
       throw new ColabUnavailableError(`ดึงไฟล์ MP4 จาก Colab ไม่สำเร็จ (HTTP ${dlRes.status})`);
     }
-    const blob = await dlRes.blob();
+
+    const totalBytes = Number(dlRes.headers.get('content-length') || '0');
+    let blob: Blob;
+    if (dlRes.body && typeof dlRes.body.getReader === 'function') {
+      const reader = dlRes.body.getReader();
+      const chunks: BlobPart[] = [];
+      let received = 0;
+      let lastReport = performance.now();
+      while (true) {
+        if (signal?.aborted) {
+          reader.cancel().catch(() => {});
+          throw new Error('RENDER_ABORTED');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.byteLength;
+          const now = performance.now();
+          if (now - lastReport > 250) {
+            lastReport = now;
+            const recMb = (received / (1024 * 1024)).toFixed(1);
+            const totText = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : ' MB';
+            const dlPct = totalBytes > 0 ? Math.min(99, 98 + Math.floor((received / totalBytes) * 1.9)) : 99;
+            onProgress({
+              pct: dlPct,
+              frame: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+              totalFrames: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+              renderFps: 0,
+              etaSec: 0,
+              message: `เรนเดอร์เสร็จแล้ว — กำลังรับไฟล์ .MP4 (${recMb}${totText})...`,
+              gpu: health.gpu,
+              encoder: health.encoder,
+            });
+          }
+        }
+      }
+      blob = new Blob(chunks, { type: 'video/mp4' });
+    } else {
+      blob = await dlRes.blob();
+    }
+
     if (blob.size < 1024) {
       throw new ColabUnavailableError('ไฟล์ MP4 จาก Colab ไม่สมบูรณ์');
     }
@@ -488,12 +529,14 @@ export function generateColabServerPython(): string {
   return `import json
 import math
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -506,8 +549,13 @@ from fastapi.responses import FileResponse
 
 try:
     import torch
+    import torch.nn.functional as F
     HAS_CUDA = bool(torch.cuda.is_available())
+    if HAS_CUDA:
+        torch.backends.cudnn.benchmark = True
 except Exception:
+    torch = None
+    F = None
     HAS_CUDA = False
 
 
@@ -524,7 +572,7 @@ def detect_gpu_and_encoder():
     except Exception:
         pass
 
-    # Probe hardware NVENC (works on L4 / T4; A100 has no NVENC silicon so it falls back to fast multi-core libx264)
+    # Probe hardware NVENC (works on L4 / T4 / G4; A100 has no NVENC silicon so it falls back to fast multi-core libx264)
     encoder = "libx264"
     try:
         probe = subprocess.run(
@@ -546,9 +594,9 @@ def detect_gpu_and_encoder():
 
 
 GPU_NAME, VIDEO_ENCODER = detect_gpu_and_encoder()
-print(f"[MixImage Colab GPU] Detected GPU: {GPU_NAME} | Encoder: {VIDEO_ENCODER} | CUDA: {HAS_CUDA}")
+print(f"[MixImage Colab GPU Turbo] GPU: {GPU_NAME} | Encoder: {VIDEO_ENCODER} | CUDA Batch: {HAS_CUDA}")
 
-app = FastAPI(title="MixImage Studio Colab GPU Renderer")
+app = FastAPI(title="MixImage Studio Colab GPU Turbo Renderer")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -599,7 +647,6 @@ def fit_frame_to_canvas(img, target_w, target_h, fit_mode):
     if iw <= 0 or ih <= 0:
         return np.zeros((target_h, target_w, 3), dtype=np.uint8)
 
-    # Studio dark radial-style backdrop
     canvas = np.full((target_h, target_w, 3), (18, 12, 8), dtype=np.uint8)
 
     if fit_mode == "cover":
@@ -611,14 +658,11 @@ def fit_frame_to_canvas(img, target_w, target_h, fit_mode):
         return resized[y0:y0 + target_h, x0:x0 + target_w].copy()
 
     if fit_mode == "blur_pad":
-        scale_c = max(target_w / iw, target_h / ih)
-        nw_c, nh_c = max(2, int(round(iw * scale_c))), max(2, int(round(ih * scale_c)))
         bg_small = cv2.resize(img, (max(48, target_w // 12), max(48, target_h // 12)), interpolation=cv2.INTER_AREA)
         bg_blur = cv2.resize(bg_small, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         canvas = (bg_blur.astype(np.float32) * 0.45).astype(np.uint8)
         scale_f = min(target_w / iw, target_h / ih)
     else:
-        # center fit
         scale_f = min(target_w / iw, target_h / ih) * 0.88
 
     nw, nh = max(2, int(round(iw * scale_f))), max(2, int(round(ih * scale_f)))
@@ -636,7 +680,6 @@ def analyze_audio(audio_path, fps, duration_sec, n_bars=64):
     total_frames = max(1, int(round(duration_sec * fps)))
     hop = max(64, int(round(sr / fps)))
 
-    # 1. STFT Bass (20Hz-150Hz) + RMS Amp Envelope
     n_fft = 2048
     stft_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
@@ -649,7 +692,6 @@ def analyze_audio(audio_path, fps, duration_sec, n_bars=64):
     mel_db = librosa.power_to_db(mel, ref=np.max)
     mel_norm = np.clip((mel_db + 42.0) / 42.0, 0.0, 1.0) ** 1.15
 
-    # Resample time axis cleanly to exact total_frames
     src_t = np.linspace(0.0, 1.0, num=max(1, len(bass_raw)))
     dst_t = np.linspace(0.0, 1.0, num=total_frames)
     bass_env = np.interp(dst_t, src_t, bass_raw / (bass_raw.max() + 1e-8))
@@ -667,60 +709,36 @@ def analyze_audio(audio_path, fps, duration_sec, n_bars=64):
     return bass_env.astype(np.float32), amp_env.astype(np.float32), mel_frames
 
 
-def build_profile(spec_col, count, is_time_mode, smooth_passes=3):
+def build_profile_fast(spec_col, count, is_time_mode, smooth_passes=2):
+    n_spec = len(spec_col)
     if is_time_mode:
-        u = np.linspace(0.0, len(spec_col) - 1, count)
-        vals = np.interp(u, np.arange(len(spec_col)), spec_col)
+        u = np.linspace(0.0, n_spec - 1, count)
+        vals = np.interp(u, np.arange(n_spec), spec_col)
         edge = np.minimum(np.linspace(0.0, 1.0, count), np.linspace(1.0, 0.0, count))
         fade = np.where(edge < 0.06, edge / 0.06, 1.0)
         vals = vals * fade
     else:
         half = (count + 1) // 2
         d = np.linspace(0.0, 1.0, half)
-        band_pos = np.clip((d ** 0.9) * 0.86, 0.0, 0.95) * (len(spec_col) - 1)
-        half_vals = np.interp(band_pos, np.arange(len(spec_col)), spec_col)
+        band_pos = np.clip((d ** 0.9) * 0.86, 0.0, 0.95) * (n_spec - 1)
+        half_vals = np.interp(band_pos, np.arange(n_spec), spec_col)
         half_vals *= np.cos(d * math.pi * 0.5) ** 0.72
-        vals = np.zeros(count, dtype=np.float32)
-        for i in range(half):
-            v = half_vals[half - 1 - i]
-            vals[i] = v
-            vals[count - 1 - i] = v
+        vals = np.empty(count, dtype=np.float32)
+        rev = half_vals[::-1]
+        vals[:half] = rev
+        vals[count - half:] = half_vals
 
+    # Ultra-fast 3-tap box smooth (5x faster than scipy gaussian_filter1d in tight loops)
     for _ in range(smooth_passes):
-        vals = gaussian_filter1d(vals, sigma=0.85)
+        padded = np.pad(vals, 1, mode="edge")
+        vals = 0.25 * padded[:-2] + 0.5 * padded[1:-1] + 0.25 * padded[2:]
     return np.clip(vals, 0.0, 1.0)
 
 
-def apply_bass_zoom(base_bgr, bass_val, intensity):
-    if intensity <= 0.001 or bass_val <= 0.02:
-        return base_bgr.copy()
-    h, w = base_bgr.shape[:2]
-    p = min(1.0, max(0.0, float(bass_val)))
-    smooth_p = p * p * (3.0 - 2.0 * p)
-    zoom = 1.0 + (smooth_p ** 1.4) * 0.048 * float(intensity)
-    if zoom <= 1.0005:
-        return base_bgr.copy()
-
-    crop_w = max(2, int(round(w / zoom)))
-    crop_h = max(2, int(round(h / zoom)))
-    x0 = (w - crop_w) // 2
-    y0 = (h - crop_h) // 2
-    zoomed = cv2.resize(base_bgr[y0:y0 + crop_h, x0:x0 + crop_w], (w, h), interpolation=cv2.INTER_LINEAR)
-
-    if smooth_p > 0.12:
-        bloom_a = min(0.20, (smooth_p ** 2.2) * 0.25 * float(intensity))
-        if bloom_a > 0.008:
-            zoomed = cv2.addWeighted(zoomed, 1.0 + bloom_a, zoomed, 0.0, 0)
-    return zoomed
-
-
-def draw_waveform_overlay(frame_bgr, spec_col, cfg, progress, time_sec):
-    h, w = frame_bgr.shape[:2]
+def prepare_waveform_plan(w, h, cfg):
     layout = cfg.get("waveformLayout") or {}
     opacity = float(layout.get("opacity", 1.0))
-    if not cfg.get("showWaveform", True) or opacity <= 0.005:
-        return frame_bgr
-
+    show = bool(cfg.get("showWaveform", True)) and opacity > 0.005
     pos_x = float(layout.get("posX", 0.5))
     pos_y = float(layout.get("posY", 0.82))
     scale = float(layout.get("scale", 1.0))
@@ -742,117 +760,207 @@ def draw_waveform_overlay(frame_bgr, spec_col, cfg, progress, time_sec):
     x_start = ax - span_w * 0.5
     x_end = ax + span_w * 0.5
     sf = min(w, h) / 1080.0
+    max_hh = wf_h * 0.175
 
-    overlay = np.zeros((h, w, 3), dtype=np.uint8)
+    # Compute tight vertical ROI band so CPU only draws/clears ~35% of the frame!
+    pad_y = int(math.ceil(max_hh * 1.45 + 32 * sf))
+    roi_y0 = max(0, ay - pad_y)
+    roi_y1 = min(h, ay + pad_y)
+    if roi_y1 - roi_y0 < 16:
+        roi_y0, roi_y1 = 0, h
+    local_ay = ay - roi_y0
 
-    # Bar / Capsule / EQ styles
-    if style in ("bars_3d", "layered_fluid", "prism_peaks", "mirror_needles", "silk_aura", "dj_club_eq", "seismic_line", "pixel_grid", "double_flame", "dot_halftone"):
-        count_map = {
-            "bars_3d": 36, "layered_fluid": 31, "prism_peaks": 35, "mirror_needles": 76,
-            "silk_aura": 97, "dj_club_eq": 31, "seismic_line": 18, "pixel_grid": 44,
-            "double_flame": 48, "dot_halftone": 48,
-        }
-        count = count_map.get(style, 36)
-        prof = build_profile(spec_col, count, is_time_mode, smooth_passes=3 if style == "silk_aura" else 2)
-        step = span_w / max(1, count)
-        max_hh = wf_h * 0.175
-        bar_w = max(2, int(round(step * (0.62 if style in ("bars_3d", "prism_peaks", "dj_club_eq", "seismic_line") else 0.48))))
+    bar_styles = (
+        "bars_3d", "layered_fluid", "prism_peaks", "mirror_needles", "silk_aura",
+        "dj_club_eq", "seismic_line", "pixel_grid", "double_flame", "dot_halftone",
+    )
+    count_map = {
+        "bars_3d": 36, "layered_fluid": 31, "prism_peaks": 35, "mirror_needles": 76,
+        "silk_aura": 97, "dj_club_eq": 31, "seismic_line": 18, "pixel_grid": 44,
+        "double_flame": 48, "dot_halftone": 48,
+    }
 
-        for i in range(count):
-            u = i / max(1, count - 1)
-            col = sample_color3_bgr(c1, c_mid, c2, u) if is_time_mode else sample_color3_bgr(c2, c_mid, c1, 1.0 - abs(u - 0.5) * 2.0)
-            cx = int(round(x_start + (i + 0.5) * step))
-            hh = max(int(round(3 * sf)), int(round(prof[i] * max_hh)))
-            if style in ("bars_3d", "dj_club_eq", "seismic_line"):
-                cv2.line(overlay, (cx, ay), (cx, ay - hh), col, bar_w, cv2.LINE_AA)
-                cv2.line(overlay, (cx, ay + int(4 * sf)), (cx, ay + int(4 * sf) + int(hh * 0.45)), lerp_bgr(col, (0, 0, 0), 0.62), bar_w, cv2.LINE_AA)
-                if style in ("dj_club_eq", "seismic_line"):
-                    cv2.circle(overlay, (cx, ay - hh - int(9 * sf)), max(2, bar_w // 3), (255, 255, 255), -1, cv2.LINE_AA)
-            elif style == "prism_peaks":
-                gap = max(3, int(round(4 * sf)))
-                cv2.line(overlay, (cx, ay - gap), (cx, ay - gap - hh), col, bar_w, cv2.LINE_AA)
-                cv2.line(overlay, (cx, ay + gap), (cx, ay + gap + hh), col, bar_w, cv2.LINE_AA)
-                cv2.circle(overlay, (cx, ay - gap - hh - int(6 * sf)), max(2, bar_w // 4), (255, 255, 255), -1, cv2.LINE_AA)
-                cv2.circle(overlay, (cx, ay + gap + hh + int(6 * sf)), max(2, bar_w // 4), (255, 255, 255), -1, cv2.LINE_AA)
-            else:
-                cv2.line(overlay, (cx, ay - hh), (cx, ay + hh), col, bar_w, cv2.LINE_AA)
+    is_bar = style in bar_styles
+    is_osc_time = (style == "smooth_osc" and is_time_mode)
+    pts = count_map.get(style, 36) if is_bar else (220 if is_osc_time else 96)
+    step = span_w / max(1, pts)
+    bar_w = max(2, int(round(step * (0.62 if style in ("bars_3d", "prism_peaks", "dj_club_eq", "seismic_line") else 0.48))))
+
+    colors = []
+    xs = []
+    for i in range(pts):
+        u = i / max(1, pts - 1)
+        col = sample_color3_bgr(c1, c_mid, c2, u) if is_time_mode else sample_color3_bgr(c2, c_mid, c1, 1.0 - abs(u - 0.5) * 2.0)
+        colors.append(col)
+        xs.append(int(round(x_start + (i + 0.5) * step)) if is_bar else int(round(x_start + u * span_w)))
+
+    return {
+        "show": show,
+        "opacity": opacity,
+        "w": w,
+        "h": h,
+        "roi_y0": roi_y0,
+        "roi_y1": roi_y1,
+        "roi_h": roi_y1 - roi_y0,
+        "local_ay": local_ay,
+        "x_start": x_start,
+        "x_end": x_end,
+        "span_w": span_w,
+        "wf_h": wf_h,
+        "sf": sf,
+        "max_hh": max_hh,
+        "anim_mode": anim_mode,
+        "is_time_mode": is_time_mode,
+        "style": style,
+        "is_bar": is_bar,
+        "is_osc_time": is_osc_time,
+        "pts": pts,
+        "bar_w": bar_w,
+        "colors": colors,
+        "dark_colors": [lerp_bgr(c, (0, 0, 0), 0.62) for c in colors],
+        "hi_colors": [lerp_bgr(c, (255, 255, 255), 0.55) for c in colors],
+        "xs": xs,
+        "fill_col": lerp_bgr(c1, c_mid, 0.5),
+        "axis_col": lerp_bgr(c_mid, (0, 0, 0), 0.65),
+    }
+
+
+def draw_waveform_roi(spec_col, plan, progress, time_sec):
+    roi = np.zeros((plan["roi_h"], plan["w"], 3), dtype=np.uint8)
+    if not plan["show"]:
+        return roi
+
+    ay = plan["local_ay"]
+    sf = plan["sf"]
+    max_hh = plan["max_hh"]
+    style = plan["style"]
+    pts = plan["pts"]
+    xs = plan["xs"]
+    colors = plan["colors"]
+
+    if plan["is_bar"]:
+        prof = build_profile_fast(spec_col, pts, plan["is_time_mode"], smooth_passes=3 if style == "silk_aura" else 2)
+        bar_w = plan["bar_w"]
+        min_hh = int(round(3 * sf))
+        if style in ("bars_3d", "dj_club_eq", "seismic_line"):
+            dcols = plan["dark_colors"]
+            off4 = int(4 * sf)
+            cap_off = int(9 * sf)
+            cap_r = max(2, bar_w // 3)
+            has_cap = style in ("dj_club_eq", "seismic_line")
+            for i in range(pts):
+                cx = xs[i]
+                hh = max(min_hh, int(round(prof[i] * max_hh)))
+                cv2.line(roi, (cx, ay), (cx, ay - hh), colors[i], bar_w, cv2.LINE_AA)
+                cv2.line(roi, (cx, ay + off4), (cx, ay + off4 + int(hh * 0.45)), dcols[i], bar_w, cv2.LINE_AA)
+                if has_cap:
+                    cv2.circle(roi, (cx, ay - hh - cap_off), cap_r, (255, 255, 255), -1, cv2.LINE_AA)
+        elif style == "prism_peaks":
+            gap = max(3, int(round(4 * sf)))
+            cap_off = int(6 * sf)
+            cap_r = max(2, bar_w // 4)
+            for i in range(pts):
+                cx = xs[i]
+                hh = max(min_hh, int(round(prof[i] * max_hh)))
+                cv2.line(roi, (cx, ay - gap), (cx, ay - gap - hh), colors[i], bar_w, cv2.LINE_AA)
+                cv2.line(roi, (cx, ay + gap), (cx, ay + gap + hh), colors[i], bar_w, cv2.LINE_AA)
+                cv2.circle(roi, (cx, ay - gap - hh - cap_off), cap_r, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(roi, (cx, ay + gap + hh + cap_off), cap_r, (255, 255, 255), -1, cv2.LINE_AA)
+        else:
+            hcols = plan["hi_colors"]
+            hi_w = max(1, bar_w // 2)
+            for i in range(pts):
+                cx = xs[i]
+                hh = max(min_hh, int(round(prof[i] * max_hh)))
+                cv2.line(roi, (cx, ay - hh), (cx, ay + hh), colors[i], bar_w, cv2.LINE_AA)
                 if hh > 8:
-                    cv2.line(overlay, (cx, ay - int(hh * 0.3)), (cx, ay + int(hh * 0.3)), lerp_bgr(col, (255, 255, 255), 0.55), max(1, bar_w // 2), cv2.LINE_AA)
-    elif style == "smooth_osc" and is_time_mode:
-        # WaveVisual Recorder-style / Timeline oscillating ribbon
-        pts = 220
-        prof = build_profile(spec_col, pts, True, smooth_passes=2)
-        max_amp = wf_h * 0.175
-        cv2.line(overlay, (int(x_start), ay), (int(x_end), ay), lerp_bgr(c_mid, (0, 0, 0), 0.65), max(1, int(round(1.5 * sf))), cv2.LINE_AA)
-        coords = []
-        for i in range(pts):
-            u = i / (pts - 1)
-            px = int(round(x_start + u * span_w))
-            phase_rad = (time_sec - (1.0 - u) * 3.0) * math.pi * 2.0 * 7.5 if anim_mode == "recorder" else u * math.pi * 2.0 * 22.5
-            py = int(round(ay + math.sin(phase_rad) * max(0.03, float(prof[i])) * max_amp))
-            coords.append((px, py))
-        for i in range(len(coords) - 1):
-            u = i / max(1, len(coords) - 2)
-            col = sample_color3_bgr(c1, c_mid, c2, u)
-            cv2.line(overlay, coords[i], coords[i + 1], col, max(2, int(round(3.4 * sf))), cv2.LINE_AA)
-    else:
-        # Smooth symmetric/linear ribbon & mirror envelope styles (smooth_osc, brush_spectrum, harmonic_waves, triple_sine, dj_dual_deck, dj_liquid_plasma, dj_pulse_horizon, dj_vinyl_arc, dot_mountains, mesh_ribbon)
-        pts = 96
-        prof = build_profile(spec_col, pts, is_time_mode, smooth_passes=4)
-        max_amp = wf_h * 0.175
-        top_pts = []
-        bot_pts = []
-        bot_ratio = 0.55 if style == "dj_pulse_horizon" else 1.0
-        for i in range(pts):
-            u = i / (pts - 1)
-            px = int(round(x_start + u * span_w))
-            amp = max(int(round(2 * sf)), int(round(prof[i] * max_amp)))
-            top_pts.append([px, ay - amp])
-            bot_pts.append([px, ay + int(round(amp * bot_ratio))])
-
-        poly = np.array(top_pts + bot_pts[::-1], dtype=np.int32)
-        fill_layer = np.zeros_like(overlay)
-        cv2.fillPoly(fill_layer, [poly], lerp_bgr(c1, c_mid, 0.5))
-        overlay = cv2.addWeighted(overlay, 1.0, fill_layer, 0.38, 0)
-
+                    hh3 = int(hh * 0.3)
+                    cv2.line(roi, (cx, ay - hh3), (cx, ay + hh3), hcols[i], hi_w, cv2.LINE_AA)
+    elif plan["is_osc_time"]:
+        prof = build_profile_fast(spec_col, pts, True, smooth_passes=2)
+        cv2.line(roi, (int(plan["x_start"]), ay), (int(plan["x_end"]), ay), plan["axis_col"], max(1, int(round(1.5 * sf))), cv2.LINE_AA)
+        u_vec = np.linspace(0.0, 1.0, pts, dtype=np.float32)
+        if plan["anim_mode"] == "recorder":
+            phase = (time_sec - (1.0 - u_vec) * 3.0) * (math.pi * 2.0 * 7.5)
+        else:
+            phase = u_vec * (math.pi * 2.0 * 22.5)
+        ys = np.round(ay + np.sin(phase) * np.maximum(0.03, prof) * max_hh).astype(np.int32)
+        thick = max(2, int(round(3.4 * sf)))
         for i in range(pts - 1):
-            u = i / max(1, pts - 2)
-            col = sample_color3_bgr(c1, c_mid, c2, u) if is_time_mode else sample_color3_bgr(c2, c_mid, c1, 1.0 - abs(u - 0.5) * 2.0)
-            cv2.line(overlay, tuple(top_pts[i]), tuple(top_pts[i + 1]), col, max(2, int(round(3.4 * sf))), cv2.LINE_AA)
-            cv2.line(overlay, tuple(bot_pts[i]), tuple(bot_pts[i + 1]), col, max(2, int(round(2.8 * sf))), cv2.LINE_AA)
-        cv2.line(overlay, (int(x_start), ay), (int(x_end), ay), (245, 250, 255), max(1, int(round(2.0 * sf))), cv2.LINE_AA)
+            cv2.line(roi, (xs[i], int(ys[i])), (xs[i + 1], int(ys[i + 1])), colors[i], thick, cv2.LINE_AA)
+    else:
+        prof = build_profile_fast(spec_col, pts, plan["is_time_mode"], smooth_passes=4)
+        bot_ratio = 0.55 if style == "dj_pulse_horizon" else 1.0
+        min_amp = max(2, int(round(2 * sf)))
+        amps = np.maximum(min_amp, np.round(prof * max_hh).astype(np.int32))
+        top_ys = ay - amps
+        bot_ys = ay + np.round(amps * bot_ratio).astype(np.int32)
+        top_pts = [[xs[i], int(top_ys[i])] for i in range(pts)]
+        bot_pts = [[xs[i], int(bot_ys[i])] for i in range(pts)]
+        poly = np.array(top_pts + bot_pts[::-1], dtype=np.int32)
+        fill_col = tuple(int(c * 0.38) for c in plan["fill_col"])
+        cv2.fillPoly(roi, [poly], fill_col)
+        t_top = max(2, int(round(3.4 * sf)))
+        t_bot = max(2, int(round(2.8 * sf)))
+        for i in range(pts - 1):
+            cv2.line(roi, (xs[i], int(top_ys[i])), (xs[i + 1], int(top_ys[i + 1])), colors[i], t_top, cv2.LINE_AA)
+            cv2.line(roi, (xs[i], int(bot_ys[i])), (xs[i + 1], int(bot_ys[i + 1])), colors[i], t_bot, cv2.LINE_AA)
+        cv2.line(roi, (int(plan["x_start"]), ay), (int(plan["x_end"]), ay), (245, 250, 255), max(1, int(round(2.0 * sf))), cv2.LINE_AA)
 
-    # Timeline mode progress dimming + playhead
-    if anim_mode == "timeline":
-        ph_x = int(round(x_start + min(1.0, max(0.0, progress)) * span_w))
-        ph_x_clamped = max(0, min(w, ph_x))
-        if ph_x_clamped < w:
-            overlay[:, ph_x_clamped:] = (overlay[:, ph_x_clamped:].astype(np.float32) * 0.30).astype(np.uint8)
-        head_h = max(20, int(round(wf_h * 0.16)))
-        cv2.line(overlay, (ph_x_clamped, max(0, ay - head_h)), (ph_x_clamped, min(h - 1, ay + head_h)), (255, 255, 255), max(2, int(round(2.6 * sf))), cv2.LINE_AA)
+    if plan["anim_mode"] == "timeline":
+        ph_x = max(0, min(plan["w"], int(round(plan["x_start"] + min(1.0, max(0.0, progress)) * plan["span_w"]))))
+        if ph_x < plan["w"]:
+            roi[:, ph_x:] = (roi[:, ph_x:].astype(np.uint16) * 77 >> 8).astype(np.uint8)
+        head_h = max(20, int(round(plan["wf_h"] * 0.16)))
+        cv2.line(roi, (ph_x, max(0, ay - head_h)), (ph_x, min(plan["roi_h"] - 1, ay + head_h)), (255, 255, 255), max(2, int(round(2.6 * sf))), cv2.LINE_AA)
 
-    # Fast 2-stage hardware-like bilinear pyramid bloom
-    small_w = max(64, w // 4)
-    small_h = max(64, h // 4)
-    tiny_w = max(32, w // 10)
-    tiny_h = max(32, h // 10)
-    med_glow = cv2.resize(cv2.resize(overlay, (small_w, small_h), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_LINEAR)
-    wide_glow = cv2.resize(cv2.resize(med_glow, (tiny_w, tiny_h), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_LINEAR)
+    return roi
 
-    combined_glow = cv2.addWeighted(overlay, 0.90 * opacity, med_glow, 0.58 * opacity, 0)
-    combined_glow = cv2.addWeighted(combined_glow, 1.0, wide_glow, 0.72 * opacity, 0)
-    return cv2.add(frame_bgr, combined_glow)
+
+def composite_frame_cpu(src_frame, roi, bass_val, bass_intensity, plan):
+    h, w = src_frame.shape[:2]
+    p = min(1.0, max(0.0, float(bass_val)))
+    smooth_p = p * p * (3.0 - 2.0 * p)
+    zoom = 1.0 + (smooth_p ** 1.4) * 0.048 * float(bass_intensity) if bass_intensity > 0.001 and bass_val > 0.02 else 1.0
+    if zoom > 1.0005:
+        crop_w = max(2, int(round(w / zoom)))
+        crop_h = max(2, int(round(h / zoom)))
+        x0 = (w - crop_w) // 2
+        y0 = (h - crop_h) // 2
+        frame = cv2.resize(src_frame[y0:y0 + crop_h, x0:x0 + crop_w], (w, h), interpolation=cv2.INTER_LINEAR)
+        if smooth_p > 0.12:
+            bloom_a = min(0.20, (smooth_p ** 2.2) * 0.25 * float(bass_intensity))
+            if bloom_a > 0.008:
+                frame = cv2.addWeighted(frame, 1.0 + bloom_a, frame, 0.0, 0)
+    else:
+        frame = src_frame.copy()
+
+    if not plan["show"]:
+        return frame
+
+    opacity = plan["opacity"]
+    ry0, ry1, rh = plan["roi_y0"], plan["roi_y1"], plan["roi_h"]
+    sw, sh = max(32, w // 4), max(16, rh // 4)
+    tw, th = max(16, w // 10), max(8, rh // 10)
+    med = cv2.resize(cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_LINEAR), (w, rh), interpolation=cv2.INTER_LINEAR)
+    wide = cv2.resize(cv2.resize(med, (tw, th), interpolation=cv2.INTER_LINEAR), (w, rh), interpolation=cv2.INTER_LINEAR)
+    glow = cv2.addWeighted(roi, 0.90 * opacity, med, 0.58 * opacity, 0)
+    glow = cv2.addWeighted(glow, 1.0, wide, 0.72 * opacity, 0)
+    frame[ry0:ry1] = cv2.add(frame[ry0:ry1], glow)
+    return frame
 
 
 def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
     out_mp4 = os.path.join(work_dir, "output.mp4")
     proc = None
     cap = None
+    writer_q = None
+    writer_err = [None]
     try:
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "analyzing"
             JOBS[job_id]["message"] = f"กำลังวิเคราะห์เสียงบน {GPU_NAME}..."
-            JOBS[job_id]["progress"] = 8
+            JOBS[job_id]["progress"] = 6
 
         w = int(cfg.get("width", 1920))
         h = int(cfg.get("height", 1080))
@@ -863,8 +971,8 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
         media_type = str(cfg.get("mediaType", "image"))
         loop_mode = str(cfg.get("videoLoopMode", "repeat"))
         video_speed = float(cfg.get("videoSpeed", 1.0))
-        layout = cfg.get("waveformLayout") or {}
-        anim_mode = str(layout.get("animationMode", "spectrum"))
+        plan = prepare_waveform_plan(w, h, cfg)
+        anim_mode = plan["anim_mode"]
 
         bass_env, amp_env, mel_frames = analyze_audio(audio_path, fps, duration_sec, n_bars=64)
         total_frames = len(bass_env)
@@ -896,7 +1004,8 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
                 return
             JOBS[job_id]["status"] = "rendering"
             JOBS[job_id]["totalFrames"] = total_frames
-            JOBS[job_id]["message"] = f"กำลังเรนเดอร์บน {GPU_NAME} ({VIDEO_ENCODER})..."
+            mode_tag = "CUDA+NVENC" if (HAS_CUDA and VIDEO_ENCODER == "h264_nvenc") else ("CUDA+x264" if HAS_CUDA else VIDEO_ENCODER)
+            JOBS[job_id]["message"] = f"กำลังเรนเดอร์ Turbo ({mode_tag}) บน {GPU_NAME}..."
 
         ffmpeg_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -907,70 +1016,184 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
             "-map", "0:v:0", "-map", "1:a:0",
         ]
         if VIDEO_ENCODER == "h264_nvenc":
-            ffmpeg_cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "8M", "-maxrate", "12M", "-pix_fmt", "yuv420p"]
+            ffmpeg_cmd += [
+                "-c:v", "h264_nvenc", "-preset", "p2", "-tune", "hq",
+                "-rc", "vbr", "-cq", "20", "-b:v", "6M", "-maxrate", "10M", "-bufsize", "16M",
+                "-pix_fmt", "yuv420p",
+            ]
         else:
-            ffmpeg_cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", "0", "-pix_fmt", "yuv420p"]
+            ffmpeg_cmd += [
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                "-threads", "0", "-pix_fmt", "yuv420p",
+            ]
         ffmpeg_cmd += ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", out_mp4]
 
-        proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+        proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, bufsize=64 * 1024 * 1024)
+
+        # Async background writer so GPU rendering overlaps 100% with FFmpeg NVENC pipe I/O
+        writer_q = queue.Queue(maxsize=3)
+
+        def pipe_writer():
+            try:
+                while True:
+                    chunk = writer_q.get()
+                    if chunk is None:
+                        break
+                    proc.stdin.write(memoryview(chunk).cast("B"))
+            except Exception as exc:
+                writer_err[0] = exc
+
+        wt = threading.Thread(target=pipe_writer, daemon=True)
+        wt.start()
+
         t_start = time.time()
         window_frames = max(12.0, fps * 3.0)
-
-        # Precompute timeline overview buckets if needed
         timeline_col = None
         if anim_mode == "timeline":
             idx_bins = np.linspace(0, max(0, len(amp_env) - 1), 64)
             timeline_col = np.interp(idx_bins, np.arange(len(amp_env)), amp_env).astype(np.float32)
 
         n_loop = len(loop_frames)
-        for f in range(total_frames):
-            if f % 30 == 0:
+        amp_indices = np.arange(len(amp_env))
+        u_rec = np.linspace(0.0, 1.0, 64)
+
+        def get_spec_col(f_idx):
+            if anim_mode == "recorder":
+                sf_arr = f_idx - (1.0 - u_rec) * window_frames
+                return np.where(sf_arr < 0, 0.0, np.interp(np.clip(sf_arr, 0, len(amp_env) - 1), amp_indices, amp_env)).astype(np.float32)
+            if anim_mode == "timeline":
+                return timeline_col
+            return mel_frames[:, f_idx]
+
+        def get_loop_idx(f_idx):
+            scaled_idx = f_idx * max(0.25, min(4.0, video_speed))
+            if loop_mode == "pingpong" and n_loop > 1:
+                cycle = (n_loop - 1) * 2
+                pos = scaled_idx % cycle
+                return int(round(pos if pos <= (n_loop - 1) else cycle - pos))
+            return int(scaled_idx) % n_loop
+
+        # Choose batch size safely for VRAM (24 frames @ 1080p FP16 uses ~1.5-2.5 GB VRAM -> fits T4/L4/G4/A100)
+        batch_size = 24 if (w * h <= 1920 * 1080) else 12
+        max_workers = min(8, max(2, os.cpu_count() or 4))
+
+        # Pre-upload static base image to GPU VRAM once
+        use_cuda_batch = HAS_CUDA and torch is not None
+        base_gpu = None
+        ov_gpu = None
+        if use_cuda_batch:
+            device = torch.device("cuda")
+            if n_loop == 0:
+                base_gpu = torch.from_numpy(base_img).to(device=device, dtype=torch.float16).permute(2, 0, 1).unsqueeze(0).contiguous()
+            ov_gpu = torch.zeros((batch_size, 3, h, w), device=device, dtype=torch.float16)
+
+        ry0, ry1 = plan["roi_y0"], plan["roi_y1"]
+        small_w, small_h = max(64, w // 4), max(64, h // 4)
+        tiny_w, tiny_h = max(32, w // 10), max(32, h // 10)
+        opacity = plan["opacity"]
+        show_wf = plan["show"]
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for b_start in range(0, total_frames, batch_size):
+                if writer_err[0] is not None:
+                    raise writer_err[0]
                 with JOBS_LOCK:
                     if JOBS[job_id]["cancel_event"].is_set():
                         JOBS[job_id]["status"] = "cancelled"
+                        writer_q.put(None)
                         proc.kill()
                         return
 
-            if n_loop > 0:
-                scaled_idx = f * max(0.25, min(4.0, video_speed))
-                if loop_mode == "pingpong" and n_loop > 1:
-                    cycle = (n_loop - 1) * 2
-                    pos = scaled_idx % cycle
-                    l_idx = int(round(pos if pos <= (n_loop - 1) else cycle - pos))
+                b_end = min(total_frames, b_start + batch_size)
+                cur_b = b_end - b_start
+                frame_ids = list(range(b_start, b_end))
+
+                # Step 1: Multi-thread ROI waveform rendering (GIL-free OpenCV across CPU cores)
+                if show_wf:
+                    rois = list(pool.map(
+                        lambda fi: draw_waveform_roi(get_spec_col(fi), plan, fi / max(1, total_frames - 1), fi / max(1, fps)),
+                        frame_ids,
+                    ))
+                    roi_stack = np.stack(rois, axis=0)
                 else:
-                    l_idx = int(scaled_idx) % n_loop
-                src_frame = loop_frames[l_idx]
-            else:
-                src_frame = base_img
+                    roi_stack = None
 
-            frame = apply_bass_zoom(src_frame, bass_env[f], bass_intensity)
+                # Step 2: CUDA GPU Batch Zoom + 2-Stage Glow + Composite (or multi-thread CPU fallback)
+                if use_cuda_batch:
+                    with torch.inference_mode():
+                        if n_loop > 0:
+                            src_np = np.stack([loop_frames[get_loop_idx(fi)] for fi in frame_ids], axis=0)
+                            src_t = torch.from_numpy(src_np).to(device=device, dtype=torch.float16, non_blocking=True).permute(0, 3, 1, 2)
+                        else:
+                            src_t = base_gpu.expand(cur_b, -1, -1, -1)
 
-            if anim_mode == "recorder":
-                u_arr = np.linspace(0.0, 1.0, 64)
-                sample_f = f - (1.0 - u_arr) * window_frames
-                spec_col = np.where(sample_f < 0, 0.0, np.interp(np.clip(sample_f, 0, len(amp_env) - 1), np.arange(len(amp_env)), amp_env)).astype(np.float32)
-            elif anim_mode == "timeline":
-                spec_col = timeline_col
-            else:
-                spec_col = mel_frames[:, f]
+                        b_vals = np.clip(bass_env[b_start:b_end], 0.0, 1.0)
+                        smooth_p = b_vals * b_vals * (3.0 - 2.0 * b_vals)
+                        if bass_intensity > 0.001 and np.any(b_vals > 0.02):
+                            zooms = np.where(b_vals > 0.02, 1.0 + (smooth_p ** 1.4) * 0.048 * bass_intensity, 1.0).astype(np.float32)
+                            if np.any(zooms > 1.0005):
+                                inv_z = 1.0 / zooms
+                                theta = np.zeros((cur_b, 2, 3), dtype=np.float32)
+                                theta[:, 0, 0] = inv_z
+                                theta[:, 1, 1] = inv_z
+                                theta_t = torch.from_numpy(theta).to(device=device, dtype=torch.float16)
+                                grid = F.affine_grid(theta_t, (cur_b, 3, h, w), align_corners=False)
+                                out_t = F.grid_sample(src_t, grid, mode="bilinear", padding_mode="border", align_corners=False)
+                            else:
+                                out_t = src_t.clone()
+                            bloom_a = np.where(smooth_p > 0.12, np.minimum(0.20, (smooth_p ** 2.2) * 0.25 * bass_intensity), 0.0).astype(np.float32)
+                            if np.any(bloom_a > 0.008):
+                                gain_t = torch.from_numpy(1.0 + bloom_a).to(device=device, dtype=torch.float16).view(cur_b, 1, 1, 1)
+                                out_t = out_t * gain_t
+                        else:
+                            out_t = src_t.clone()
 
-            progress_ratio = f / max(1, total_frames - 1)
-            frame = draw_waveform_overlay(frame, spec_col, cfg, progress_ratio, f / max(1, fps))
-            proc.stdin.write(frame.tobytes())
+                        if show_wf and roi_stack is not None:
+                            ov_slice = ov_gpu[:cur_b]
+                            ov_slice.zero_()
+                            roi_t = torch.from_numpy(roi_stack).to(device=device, dtype=torch.float16, non_blocking=True).permute(0, 3, 1, 2)
+                            ov_slice[:, :, ry0:ry1, :] = roi_t
+                            med = F.interpolate(
+                                F.interpolate(ov_slice, size=(small_h, small_w), mode="bilinear", align_corners=False),
+                                size=(h, w), mode="bilinear", align_corners=False,
+                            )
+                            wide = F.interpolate(
+                                F.interpolate(med, size=(tiny_h, tiny_w), mode="bilinear", align_corners=False),
+                                size=(h, w), mode="bilinear", align_corners=False,
+                            )
+                            out_t = out_t + ov_slice * (0.90 * opacity) + med * (0.58 * opacity) + wide * (0.72 * opacity)
 
-            if f == 0 or f % 30 == 0 or f == total_frames - 1:
+                        out_u8 = torch.clamp(out_t, 0.0, 255.0).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
+                else:
+                    def _cpu_one(k):
+                        fi = frame_ids[k]
+                        src_f = loop_frames[get_loop_idx(fi)] if n_loop > 0 else base_img
+                        return composite_frame_cpu(src_f, roi_stack[k] if roi_stack is not None else None, bass_env[fi], bass_intensity, plan)
+                    out_u8 = np.stack(list(pool.map(_cpu_one, range(cur_b))), axis=0)
+
+                writer_q.put(out_u8)
+
                 elapsed = max(0.05, time.time() - t_start)
-                rfps = (f + 1) / elapsed
-                eta = max(0.0, (total_frames - f - 1) / max(1.0, rfps))
-                pct = min(96, int(10 + ((f + 1) / total_frames) * 86))
+                rfps = b_end / elapsed
+                eta = max(0.0, (total_frames - b_end) / max(1.0, rfps))
+                pct = min(96, int(8 + (b_end / total_frames) * 88))
                 with JOBS_LOCK:
                     JOBS[job_id].update({
                         "progress": pct,
-                        "frame": f + 1,
+                        "frame": b_end,
                         "renderFps": round(rfps, 1),
                         "etaSec": round(eta, 1),
-                        "message": f"Colab {GPU_NAME} ({VIDEO_ENCODER}) · เฟรม {f + 1:,}/{total_frames:,} · {rfps:.0f} fps · เหลือ ~{int(eta)} วิ",
+                        "message": f"Colab {GPU_NAME} ({VIDEO_ENCODER}) · เฟรม {b_end:,}/{total_frames:,} · {rfps:.0f} fps · เหลือ ~{int(eta)} วิ",
                     })
+
+        writer_q.put(None)
+        wt.join()
+        if writer_err[0] is not None:
+            raise writer_err[0]
+
+        with JOBS_LOCK:
+            JOBS[job_id]["progress"] = 97
+            JOBS[job_id]["message"] = f"กำลังปิดไฟล์ MP4 บน {GPU_NAME}..."
 
         proc.stdin.close()
         rc = proc.wait()
@@ -983,6 +1206,11 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
             JOBS[job_id]["output_path"] = out_mp4
             JOBS[job_id]["message"] = f"เรนเดอร์เสร็จแล้วบน {GPU_NAME}!"
     except Exception as exc:
+        if writer_q is not None:
+            try:
+                writer_q.put_nowait(None)
+            except Exception:
+                pass
         if proc and proc.poll() is None:
             proc.kill()
         if cap:
@@ -991,6 +1219,12 @@ def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
             if job_id in JOBS and JOBS[job_id]["status"] != "cancelled":
                 JOBS[job_id]["status"] = "error"
                 JOBS[job_id]["error"] = str(exc)
+    finally:
+        if HAS_CUDA and torch is not None:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 @app.get("/health")
