@@ -1,6 +1,30 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Download, Film, HardDrive, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  Cloud,
+  Cpu,
+  Download,
+  ExternalLink,
+  Film,
+  HardDrive,
+  RefreshCw,
+  X,
+  Zap,
+} from 'lucide-react';
 import { DspAnalysisResult, analyzeAudioSamples, sampleDspAtTime } from '../engine/dsp';
+import {
+  COLAB_GITHUB_NOTEBOOK_URL,
+  ColabHealthStatus,
+  ColabUnavailableError,
+  RenderEngineMode,
+  checkColabHealth,
+  generateColabNotebookJson,
+  getSavedColabUrl,
+  getSavedRenderEngineMode,
+  renderVideoOnColab,
+  saveColabUrl,
+  saveRenderEngineMode,
+} from '../engine/colabBridge';
 import {
   DriveFileItem,
   findDriveFileByExactName,
@@ -120,6 +144,11 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
 }) => {
   const [resolutionScale, setResolutionScale] = useState<'1080p' | '720p'>('1080p');
   const [renderFps, setRenderFps] = useState<FpsOption>(fps);
+  const [engineMode, setEngineMode] = useState<RenderEngineMode>(() => getSavedRenderEngineMode());
+  const [colabUrl, setColabUrl] = useState<string>(() => getSavedColabUrl());
+  const [colabHealth, setColabHealth] = useState<ColabHealthStatus | null>(null);
+  const [isCheckingColab, setIsCheckingColab] = useState(false);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [status, setStatus] = useState<RenderStatus>('idle');
   const [progressPct, setProgressPct] = useState(0);
   const [statusText, setStatusText] = useState('');
@@ -140,7 +169,46 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   const supportedFallbackFormat = getBrowserRecordingFormat();
   const captureStreamSupported =
     typeof HTMLCanvasElement !== 'undefined' && 'captureStream' in HTMLCanvasElement.prototype;
-  const canExport = webCodecsAvailable || (Boolean(supportedFallbackFormat) && captureStreamSupported);
+  const canExport =
+    webCodecsAvailable ||
+    (Boolean(supportedFallbackFormat) && captureStreamSupported) ||
+    (engineMode === 'colab' && Boolean(colabUrl.trim()));
+
+  const handleChangeEngineMode = useCallback((nextMode: RenderEngineMode) => {
+    setEngineMode(nextMode);
+    saveRenderEngineMode(nextMode);
+  }, []);
+
+  const handleCheckColab = useCallback(
+    async (rawInput?: string) => {
+      const target = rawInput !== undefined ? rawInput : colabUrl;
+      const saved = saveColabUrl(target);
+      setColabUrl(saved);
+      if (!saved) {
+        setColabHealth(null);
+        return;
+      }
+      setIsCheckingColab(true);
+      try {
+        const res = await checkColabHealth(saved, 5000);
+        setColabHealth(res);
+      } finally {
+        setIsCheckingColab(false);
+      }
+    },
+    [colabUrl]
+  );
+
+  const handleDownloadColabNotebook = useCallback(() => {
+    const json = generateColabNotebookJson();
+    const blob = new Blob([json], { type: 'application/x-ipynb+json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'MixImage_Studio_Colab_GPU.ipynb';
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
 
   const fullSongSec = useMemo(() => {
     if (songDuration && songDuration > 0) return songDuration;
@@ -162,12 +230,28 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
   });
 
   useEffect(() => {
-    if (isOpen) {
-      setSelectedDuration(trimInfo.effectiveDuration);
-      setResolutionScale('1080p');
-      setRenderFps(fps);
+    if (!isOpen) return;
+    setSelectedDuration(trimInfo.effectiveDuration);
+    setResolutionScale('1080p');
+    setRenderFps(fps);
+    setFallbackNotice(null);
+
+    const savedUrl = getSavedColabUrl();
+    if (savedUrl && engineMode !== 'local') {
+      let cancelled = false;
+      setIsCheckingColab(true);
+      checkColabHealth(savedUrl, 4500)
+        .then((res) => {
+          if (!cancelled) setColabHealth(res);
+        })
+        .finally(() => {
+          if (!cancelled) setIsCheckingColab(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [isOpen, trimInfo.effectiveDuration, fps]);
+  }, [isOpen, trimInfo.effectiveDuration, fps, engineMode]);
 
   if (!isOpen) return null;
 
@@ -192,6 +276,7 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
     setProgressPct(0);
     setStatusText('');
     setErrorMsg(null);
+    setFallbackNotice(null);
     setDriveSavedName(null);
     setDriveSaveError(null);
     setOverwriteCandidate(null);
@@ -461,12 +546,107 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
       setOverwriteCandidate(null);
       setVideoFormat(null);
       setErrorMsg(null);
+      setFallbackNotice(null);
       setStatus('rendering');
       setProgressPct(0);
       setStatusText('กำลังเตรียมข้อมูลคลื่นความถี่เบสและตัวเข้ารหัส MP4...');
 
+      const normalizedColab = saveColabUrl(colabUrl);
+      const shouldTryColab =
+        engineMode === 'colab' || (engineMode === 'auto' && Boolean(normalizedColab));
+
+      if (shouldTryColab) {
+        if (!normalizedColab) {
+          throw new Error(
+            'กรุณาวางลิงก์ Colab GPU (https://xxxx.trycloudflare.com) หรือสลับเป็นโหมด "อัตโนมัติ / บนเครื่อง"'
+          );
+        }
+
+        try {
+          setStatusText('กำลังเชื่อมต่อ Google Colab GPU...');
+          const colabRes = await renderVideoOnColab({
+            colabUrl: normalizedColab,
+            payload: {
+              width: outW,
+              height: outH,
+              fps: renderFps,
+              ratio,
+              fitMode,
+              mediaType,
+              videoLoopMode,
+              videoSpeed,
+              style,
+              theme,
+              colorMix,
+              bassIntensity,
+              showWaveform,
+              waveformLayout,
+              durationSec,
+            },
+            imageEl,
+            videoSrc,
+            audioSamples,
+            audioBuffer,
+            audioSampleRate,
+            startTimeSec: clampedStartTime,
+            signal: controller.signal,
+            onProgress: (info) => {
+              setProgressPct(info.pct);
+              const speedPart =
+                info.renderFps > 0
+                  ? ` · ${info.renderFps.toFixed(0)} fps${
+                      info.etaSec > 0 ? ` · เหลือ ~${Math.ceil(info.etaSec)} วิ` : ''
+                    }`
+                  : '';
+              setStatusText(
+                info.frame > 0
+                  ? `☁️ Colab ${info.gpu} (${info.encoder}${speedPart}) เฟรม ${info.frame.toLocaleString()} / ${info.totalFrames.toLocaleString()}`
+                  : `☁️ ${info.message}`
+              );
+            },
+          });
+
+          const mp4Format: RecordingFormat = {
+            mimeType: 'video/mp4',
+            extension: 'mp4',
+            label: 'MP4',
+          };
+          const url = URL.createObjectURL(colabRes.blob);
+          renderedBlobRef.current = colabRes.blob;
+          setVideoUrl(url);
+          setVideoFormat(mp4Format);
+          setProgressPct(100);
+          setStatus('done');
+          setStatusText(
+            `☁️ เรนเดอร์ด้วย Colab ${colabRes.gpu} (${colabRes.encoder}) ความยาว ${formatTime(durationSec)} เสร็จสมบูรณ์!`
+          );
+          return;
+        } catch (colabErr) {
+          if (colabErr instanceof Error && colabErr.message === 'RENDER_ABORTED') {
+            throw colabErr;
+          }
+          if (engineMode === 'auto' && colabErr instanceof ColabUnavailableError) {
+            setColabHealth({
+              ok: false,
+              gpu: '',
+              encoder: '',
+              cuda: false,
+              error: colabErr.message,
+            });
+            setFallbackNotice(
+              `Colab GPU ไม่พร้อมใช้งาน/โควตาหมด (${colabErr.message}) — สลับมาเรนเดอร์บนเครื่องอัตโนมัติแล้ว`
+            );
+            setProgressPct(0);
+            setStatusText('สลับมาเรนเดอร์บนเครื่องด้วย WebCodecs อัตโนมัติ...');
+          } else {
+            throw colabErr;
+          }
+        }
+      }
+
+      // Reuse cached DSP directly (sampleDspAtTime performs smooth Hermite interpolation across any FPS)
       const dsp: DspAnalysisResult =
-        cachedDsp && cachedDsp.fps === renderFps
+        cachedDsp && cachedDsp.totalFrames > 0
           ? cachedDsp
           : analyzeAudioSamples(audioSamples, audioSampleRate, renderFps, 64);
 
@@ -595,15 +775,23 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
           renderCanvas,
           drawFrameAt,
           signal: controller.signal,
-          onProgress: (pct, curFrame, totFrames) => {
+          onProgress: (pct, curFrame, totFrames, info) => {
             setProgressPct(Math.min(100, Math.round(progressOffset + pct * progressScale)));
             if (curFrame >= totFrames && pct === 98) {
               setStatusText('ประมวลผลครบทุกเฟรมแล้ว กำลังปิดไฟล์ MP4...');
             } else if (curFrame >= totFrames && pct === 99) {
               setStatusText('กำลังเตรียมไฟล์ MP4 สำหรับดาวน์โหลด...');
             } else {
+              const accelLabel =
+                info?.hardwareAcceleration === 'prefer-hardware' ? 'GPU' : 'CPU';
+              const speedPart =
+                info && info.renderFps > 0
+                  ? ` (${accelLabel} · ${info.renderFps.toFixed(0)} fps${
+                      info.etaSec > 0 ? ` · เหลือ ~${Math.ceil(info.etaSec)} วิ` : ''
+                    })`
+                  : ` (${accelLabel})`;
               setStatusText(
-                `กำลังเรนเดอร์ .MP4 เฟรมที่ ${curFrame.toLocaleString()} / ${totFrames.toLocaleString()} (${formatTime(durationSec)})`
+                `⚡ เรนเดอร์บนเครื่อง${speedPart} เฟรม ${curFrame.toLocaleString()} / ${totFrames.toLocaleString()}`
               );
             }
           },
@@ -710,10 +898,155 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
           >
             {!canExport
               ? 'เบราว์เซอร์นี้ไม่รองรับการสร้างไฟล์วิดีโอในหน้าเว็บ'
-              : webCodecsAvailable
-                ? '⚡ ประมวลผลบนเครื่อง 100% ด้วย WebCodecs H.264/MP4 เรนเดอร์ทีละเฟรมตรงเวลา (ไม่ใช้วิธีอัดหน้าจอ) และยึดความยาวตามไฟล์เพลง'
-                : 'เบราว์เซอร์นี้ใช้โหมดสร้างวิดีโอในเครื่องโดยตรง (แนะนำใช้ Chrome/Edge เพื่อใช้ WebCodecs แบบเรนเดอร์ออฟไลน์)'}
+              : engineMode === 'auto'
+                ? '⚡ โหมด Hybrid อัตโนมัติ: ใช้ Google Colab GPU (L4/T4/A100) เมื่อเชื่อมต่อไว้ และสลับมาเรนเดอร์บนเครื่องด้วย WebCodecs ทันทีเมื่อโควตาหมด'
+                : engineMode === 'colab'
+                  ? '☁️ โหมด Colab GPU: ส่งงานไปเรนเดอร์บน Google Colab GPU โดยตรง (แนะนำ L4 เพื่อใช้ NVENC เร็วสุดและประหยัดโควตา)'
+                  : webCodecsAvailable
+                    ? '⚡ โหมดบนเครื่อง: ประมวลผล 100% ด้วย WebCodecs H.264/MP4 (GPU Hardware Accel) เรนเดอร์ตรงทุกเฟรม'
+                    : 'เบราว์เซอร์นี้ใช้โหมดสร้างวิดีโอในเครื่องโดยตรง (แนะนำ Chrome/Edge สำหรับ WebCodecs)'}
           </div>
+
+          {(status === 'idle' || status === 'error') && (
+            <div className="metal-well-3d rounded-2xl p-3 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-engraved flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>โหมดตัวเร่งเรนเดอร์ (Colab GPU ↔ บนเครื่อง)</span>
+                </span>
+                {engineMode !== 'local' && colabHealth && (
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                      colabHealth.ok
+                        ? 'bg-emerald-200/80 text-emerald-950 border border-emerald-600/40'
+                        : 'bg-amber-200/80 text-amber-950 border border-amber-600/40'
+                    }`}
+                  >
+                    {colabHealth.ok
+                      ? `🟢 ${colabHealth.gpu} (${colabHealth.encoder})`
+                      : '⚪ Colab ออฟไลน์'}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleChangeEngineMode('auto')}
+                  aria-pressed={engineMode === 'auto'}
+                  className={`px-2 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    engineMode === 'auto' ? 'metal-btn-active' : 'metal-btn-3d'
+                  }`}
+                >
+                  <Zap className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>อัตโนมัติ</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeEngineMode('colab')}
+                  aria-pressed={engineMode === 'colab'}
+                  className={`px-2 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    engineMode === 'colab' ? 'metal-btn-active' : 'metal-btn-3d'
+                  }`}
+                >
+                  <Cloud className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>Colab GPU</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeEngineMode('local')}
+                  aria-pressed={engineMode === 'local'}
+                  className={`px-2 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    engineMode === 'local' ? 'metal-btn-active' : 'metal-btn-3d'
+                  }`}
+                >
+                  <Cpu className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>บนเครื่อง</span>
+                </button>
+              </div>
+
+              {engineMode !== 'local' && (
+                <div className="flex flex-col gap-2 pt-1">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="url"
+                      aria-label="ลิงก์ Colab GPU Server"
+                      placeholder="วางลิงก์ https://xxxx.trycloudflare.com จาก Colab"
+                      value={colabUrl}
+                      onChange={(e) => {
+                        setColabUrl(e.target.value);
+                        setColabHealth(null);
+                      }}
+                      onBlur={() => {
+                        const saved = saveColabUrl(colabUrl);
+                        setColabUrl(saved);
+                      }}
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/65 border border-slate-500/40 text-xs font-mono text-slate-900 placeholder:text-slate-500 focus:outline-none focus:border-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleCheckColab()}
+                      disabled={isCheckingColab || !colabUrl.trim()}
+                      className="px-2.5 py-1.5 rounded-xl metal-btn-3d text-[11px] font-bold shrink-0 inline-flex items-center gap-1 disabled:opacity-45"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${isCheckingColab ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>ทดสอบ</span>
+                    </button>
+                  </div>
+
+                  {colabHealth && !colabHealth.ok && (
+                    <p className="text-[11px] text-amber-950 font-medium">
+                      ⚠️ {colabHealth.error}
+                      {engineMode === 'auto'
+                        ? ' — หากกดเรนเดอร์ตอนนี้ ระบบจะสลับมาใช้บนเครื่องให้อัตโนมัติ'
+                        : ''}
+                    </p>
+                  )}
+
+                  {!colabUrl.trim() && engineMode === 'auto' && (
+                    <p className="text-[11px] text-engraved-sub">
+                      ยังไม่เชื่อม Colab → กดเรนเดอร์ได้ทันทีบนเครื่อง หรือกดปุ่มด้านล่างเพื่อเปิด Colab GPU
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <a
+                      href={COLAB_GITHUB_NOTEBOOK_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl metal-btn-active text-[11px] font-bold transition-all"
+                    >
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                      <span>เปิด Google Colab GPU (1 คลิก)</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={handleDownloadColabNotebook}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl metal-btn-3d text-[11px] font-semibold transition-all"
+                    >
+                      <Download className="w-3 h-3" aria-hidden="true" />
+                      <span>ดาวน์โหลด .ipynb</span>
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-engraved-sub leading-relaxed">
+                    💡 แนะนำเลือก Runtime: <strong>L4 GPU</strong> (มี NVENC เร็วสุด + ประหยัดโควตากว่า A100 ~5 เท่า) หรือใช้ T4 / A100 ได้อัตโนมัติ — รันเซลล์เดียวแล้วนำลิงก์มาวาง
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {fallbackNotice && (
+            <div
+              role="status"
+              className="text-xs font-semibold text-amber-950 bg-amber-200/80 border border-amber-600/50 rounded-xl px-3 py-2"
+            >
+              🔄 {fallbackNotice}
+            </div>
+          )}
 
           {status === 'idle' && (
             <div className="flex flex-col gap-3">
@@ -1047,9 +1380,13 @@ export const RenderExportModal = React.memo<RenderExportModalProps>(({
 
           <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-500/35">
             <span className="text-[11px] text-engraved-sub font-medium">
-              {webCodecsAvailable
-                ? '💡 เรนเดอร์ตรงทุกเฟรมด้วย H.264 + AAC'
-                : '💡 แนะนำเปิดหน้านี้ทิ้งไว้ขณะเรนเดอร์'}
+              {engineMode === 'auto' && colabUrl.trim()
+                ? '☁️ Colab GPU → ⚡ บนเครื่องอัตโนมัติเมื่อหมดโควตา'
+                : engineMode === 'colab'
+                  ? '☁️ เรนเดอร์ด้วย Google Colab GPU'
+                  : webCodecsAvailable
+                    ? '⚡ เรนเดอร์บนเครื่อง H.264 + AAC (GPU Accel)'
+                    : '💡 แนะนำเปิดหน้านี้ทิ้งไว้ขณะเรนเดอร์'}
             </span>
             <div className="flex items-center gap-2">
               {isBusy ? (

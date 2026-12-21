@@ -1,0 +1,1188 @@
+import type {
+  AspectRatioKey,
+  ColorThemeKey,
+  FitMode,
+  FpsOption,
+  MediaInputType,
+  VideoLoopMode,
+  WaveformColorMix,
+  WaveformLayoutConfig,
+  WaveformStyle,
+} from './presets';
+import { encodeWav } from './dsp';
+
+export type RenderEngineMode = 'auto' | 'colab' | 'local';
+
+export const COLAB_GITHUB_NOTEBOOK_URL =
+  'https://colab.research.google.com/github/MIXIMAGE-BY-ZERODAY/miximage-sync-studio/blob/main/colab/MixImage_Studio_Colab_GPU.ipynb';
+
+const STORAGE_KEY_COLAB_URL = 'miximage_colab_gpu_url_v1';
+const STORAGE_KEY_ENGINE_MODE = 'miximage_render_engine_mode_v1';
+
+export interface ColabHealthStatus {
+  ok: boolean;
+  gpu: string;
+  encoder: string;
+  cuda: boolean;
+  error?: string;
+}
+
+export interface ColabRenderProgress {
+  pct: number;
+  frame: number;
+  totalFrames: number;
+  renderFps: number;
+  etaSec: number;
+  message: string;
+  gpu: string;
+  encoder: string;
+}
+
+export interface ColabRenderJobPayload {
+  width: number;
+  height: number;
+  fps: FpsOption;
+  ratio: AspectRatioKey;
+  fitMode: FitMode;
+  mediaType: MediaInputType;
+  videoLoopMode: VideoLoopMode;
+  videoSpeed: number;
+  style: WaveformStyle;
+  theme: ColorThemeKey;
+  colorMix: WaveformColorMix;
+  bassIntensity: number;
+  showWaveform: boolean;
+  waveformLayout: WaveformLayoutConfig;
+  durationSec: number;
+}
+
+export class ColabUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ColabUnavailableError';
+  }
+}
+
+export function normalizeColabUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return withProto.replace(/\/+$/, '');
+}
+
+export function getSavedColabUrl(): string {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    return normalizeColabUrl(localStorage.getItem(STORAGE_KEY_COLAB_URL) || '');
+  } catch {
+    return '';
+  }
+}
+
+export function saveColabUrl(url: string): string {
+  const normalized = normalizeColabUrl(url);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (normalized) {
+        localStorage.setItem(STORAGE_KEY_COLAB_URL, normalized);
+      } else {
+        localStorage.removeItem(STORAGE_KEY_COLAB_URL);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return normalized;
+}
+
+export function getSavedRenderEngineMode(): RenderEngineMode {
+  try {
+    if (typeof localStorage === 'undefined') return 'auto';
+    const raw = localStorage.getItem(STORAGE_KEY_ENGINE_MODE);
+    if (raw === 'colab' || raw === 'local' || raw === 'auto') return raw;
+    return 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function saveRenderEngineMode(mode: RenderEngineMode): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY_ENGINE_MODE, mode);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function checkColabHealth(
+  rawUrl: string,
+  timeoutMs = 5000
+): Promise<ColabHealthStatus> {
+  const baseUrl = normalizeColabUrl(rawUrl);
+  if (!baseUrl) {
+    return { ok: false, gpu: '', encoder: '', cuda: false, error: 'ยังไม่ได้ระบุลิงก์ Colab GPU' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${baseUrl}/health`, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        gpu: '',
+        encoder: '',
+        cuda: false,
+        error: `Colab ตอบกลับ HTTP ${res.status}`,
+      };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      gpu?: string;
+      encoder?: string;
+      cuda?: boolean;
+    };
+    if (!data?.ok) {
+      return {
+        ok: false,
+        gpu: '',
+        encoder: '',
+        cuda: false,
+        error: 'Colab Server ยังไม่พร้อมรับงาน',
+      };
+    }
+    return {
+      ok: true,
+      gpu: data.gpu || 'Google Colab GPU',
+      encoder: data.encoder || 'h264',
+      cuda: Boolean(data.cuda),
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'เชื่อมต่อ Colab เกินเวลา (หมดโควตาหรือปิด Session แล้ว)'
+        : 'ไม่สามารถเชื่อมต่อ Colab Server ได้';
+    return { ok: false, gpu: '', encoder: '', cuda: false, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sliceAudioToMonoWavBlob(
+  audioSamples: Float32Array,
+  audioBuffer: AudioBuffer | null,
+  audioSampleRate: number,
+  startTimeSec: number,
+  durationSec: number
+): Blob {
+  const sr = audioBuffer ? audioBuffer.sampleRate : audioSampleRate;
+  const srcLen = audioBuffer ? audioBuffer.length : audioSamples.length;
+  const startIdx = Math.max(0, Math.round(startTimeSec * sr));
+  const totalSamples = Math.max(1, Math.round(durationSec * sr));
+  const slice = new Float32Array(totalSamples);
+
+  if (audioBuffer) {
+    const channels = audioBuffer.numberOfChannels;
+    const chArrays = Array.from({ length: channels }, (_, c) => audioBuffer.getChannelData(c));
+    for (let i = 0; i < totalSamples; i++) {
+      const idx = (startIdx + i) % srcLen;
+      let sum = 0;
+      for (let c = 0; c < channels; c++) sum += chArrays[c][idx];
+      slice[i] = sum / channels;
+    }
+  } else {
+    for (let i = 0; i < totalSamples; i++) {
+      slice[i] = audioSamples[(startIdx + i) % srcLen];
+    }
+  }
+
+  const wavBytes = encodeWav(slice, sr);
+  return new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+}
+
+async function imageElementToBlob(img: HTMLImageElement): Promise<Blob> {
+  const w = img.naturalWidth || img.width || 1080;
+  const h = img.naturalHeight || img.height || 1080;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('ไม่สามารถเตรียมไฟล์ภาพสำหรับส่งไป Colab ได้');
+  ctx.drawImage(img, 0, 0, w, h);
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error('แปลงไฟล์ภาพไม่สำเร็จ'))),
+      'image/png'
+    );
+  });
+}
+
+const waitMs = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('RENDER_ABORTED'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('RENDER_ABORTED'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+export async function renderVideoOnColab(options: {
+  colabUrl: string;
+  payload: ColabRenderJobPayload;
+  imageEl: HTMLImageElement | null;
+  videoSrc: string | null;
+  audioSamples: Float32Array;
+  audioBuffer: AudioBuffer | null;
+  audioSampleRate: number;
+  startTimeSec: number;
+  onProgress: (info: ColabRenderProgress) => void;
+  signal?: AbortSignal;
+}): Promise<{ blob: Blob; gpu: string; encoder: string }> {
+  const {
+    colabUrl,
+    payload,
+    imageEl,
+    videoSrc,
+    audioSamples,
+    audioBuffer,
+    audioSampleRate,
+    startTimeSec,
+    onProgress,
+    signal,
+  } = options;
+
+  const baseUrl = normalizeColabUrl(colabUrl);
+  if (!baseUrl) {
+    throw new ColabUnavailableError('ยังไม่ได้ตั้งค่าลิงก์ Colab GPU Server');
+  }
+
+  const health = await checkColabHealth(baseUrl, 5000);
+  if (!health.ok) {
+    throw new ColabUnavailableError(health.error || 'Colab GPU ไม่พร้อมใช้งาน');
+  }
+
+  if (signal?.aborted) throw new Error('RENDER_ABORTED');
+
+  onProgress({
+    pct: 3,
+    frame: 0,
+    totalFrames: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+    renderFps: 0,
+    etaSec: 0,
+    message: `เชื่อมต่อ ${health.gpu} (${health.encoder}) สำเร็จ — กำลังส่งไฟล์สื่อ...`,
+    gpu: health.gpu,
+    encoder: health.encoder,
+  });
+
+  // 1. Prepare media & trimmed WAV blobs
+  let mediaBlob: Blob;
+  let mediaFilename: string;
+  if (payload.mediaType === 'video' && videoSrc) {
+    const mediaRes = await fetch(videoSrc, { signal });
+    if (!mediaRes.ok) throw new Error('ไม่สามารถอ่านไฟล์วิดีโอต้นฉบับได้');
+    mediaBlob = await mediaRes.blob();
+    mediaFilename = mediaBlob.type.includes('webm') ? 'media.webm' : 'media.mp4';
+  } else if (imageEl) {
+    mediaBlob = await imageElementToBlob(imageEl);
+    mediaFilename = 'artwork.png';
+  } else {
+    throw new Error('ไม่พบไฟล์ภาพหรือวิดีโอสำหรับส่งไป Colab');
+  }
+
+  const audioBlob = sliceAudioToMonoWavBlob(
+    audioSamples,
+    audioBuffer,
+    audioSampleRate,
+    startTimeSec,
+    payload.durationSec
+  );
+
+  const form = new FormData();
+  form.append('media', mediaBlob, mediaFilename);
+  form.append('audio', audioBlob, 'audio.wav');
+  form.append('config', JSON.stringify(payload));
+
+  // 2. Start async render job on Colab
+  let startRes: Response;
+  try {
+    startRes = await fetch(`${baseUrl}/render/start`, {
+      method: 'POST',
+      mode: 'cors',
+      body: form,
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw new Error('RENDER_ABORTED');
+    throw new ColabUnavailableError(
+      err instanceof Error ? `ส่งงานไป Colab ไม่สำเร็จ: ${err.message}` : 'ส่งงานไป Colab ไม่สำเร็จ'
+    );
+  }
+
+  if (!startRes.ok) {
+    const errText = await startRes.text().catch(() => '');
+    throw new ColabUnavailableError(
+      `Colab ปฏิเสธงาน (HTTP ${startRes.status})${errText ? `: ${errText.slice(0, 120)}` : ''}`
+    );
+  }
+
+  const startData = (await startRes.json()) as { jobId?: string };
+  const jobId = startData?.jobId;
+  if (!jobId) {
+    throw new ColabUnavailableError('Colab ไม่ได้ส่งรหัส Job ID กลับมา');
+  }
+
+  const onAbort = () => {
+    fetch(`${baseUrl}/render/cancel/${encodeURIComponent(jobId)}`, {
+      method: 'POST',
+      mode: 'cors',
+    }).catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  // 3. Poll status until done (resilient to transient tunnel blips; falls back on Colab disconnect)
+  let consecutiveNetworkFailures = 0;
+  try {
+    while (true) {
+      if (signal?.aborted) throw new Error('RENDER_ABORTED');
+
+      let stRes: Response;
+      try {
+        stRes = await fetch(`${baseUrl}/render/status/${encodeURIComponent(jobId)}`, {
+          method: 'GET',
+          mode: 'cors',
+          cache: 'no-store',
+          signal,
+        });
+        consecutiveNetworkFailures = 0;
+      } catch (err) {
+        if (signal?.aborted) throw new Error('RENDER_ABORTED');
+        consecutiveNetworkFailures++;
+        if (consecutiveNetworkFailures >= 4) {
+          throw new ColabUnavailableError(
+            'ขาดการเชื่อมต่อกับ Google Colab ระหว่างเรนเดอร์ (Session ถูกตัดหรือโควตาหมด)'
+          );
+        }
+        await waitMs(1200, signal);
+        continue;
+      }
+
+      if (stRes.status === 502 || stRes.status === 503 || stRes.status === 524 || stRes.status === 404) {
+        consecutiveNetworkFailures++;
+        if (consecutiveNetworkFailures >= 3) {
+          throw new ColabUnavailableError(
+            `Google Colab หยุดทำงานกลางคัน (HTTP ${stRes.status}) — อาจหมดโควตา GPU`
+          );
+        }
+        await waitMs(1200, signal);
+        continue;
+      }
+
+      if (!stRes.ok) {
+        throw new ColabUnavailableError(`Colab status error HTTP ${stRes.status}`);
+      }
+
+      const st = (await stRes.json()) as {
+        status?: string;
+        progress?: number;
+        frame?: number;
+        totalFrames?: number;
+        renderFps?: number;
+        etaSec?: number;
+        message?: string;
+        error?: string;
+        gpu?: string;
+        encoder?: string;
+      };
+
+      const gpuLabel = st.gpu || health.gpu;
+      const encLabel = st.encoder || health.encoder;
+
+      if (st.status === 'error') {
+        throw new ColabUnavailableError(st.error || 'Colab เกิดข้อผิดพลาดระหว่างเรนเดอร์');
+      }
+      if (st.status === 'cancelled') {
+        throw new Error('RENDER_ABORTED');
+      }
+
+      onProgress({
+        pct: Math.min(97, Math.max(5, Math.round(st.progress ?? 5))),
+        frame: st.frame ?? 0,
+        totalFrames: st.totalFrames ?? Math.max(1, Math.round(payload.durationSec * payload.fps)),
+        renderFps: st.renderFps ?? 0,
+        etaSec: st.etaSec ?? 0,
+        message: st.message || `Colab GPU (${gpuLabel}) กำลังเรนเดอร์...`,
+        gpu: gpuLabel,
+        encoder: encLabel,
+      });
+
+      if (st.status === 'done') {
+        break;
+      }
+
+      await waitMs(750, signal);
+    }
+
+    // 4. Download rendered MP4 blob from Colab
+    onProgress({
+      pct: 98,
+      frame: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+      totalFrames: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+      renderFps: 0,
+      etaSec: 0,
+      message: `เรนเดอร์บน ${health.gpu} เสร็จแล้ว — กำลังรับไฟล์ .MP4 กลับเข้าเครื่อง...`,
+      gpu: health.gpu,
+      encoder: health.encoder,
+    });
+
+    const dlRes = await fetch(`${baseUrl}/render/result/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+      mode: 'cors',
+      signal,
+    });
+    if (!dlRes.ok) {
+      throw new ColabUnavailableError(`ดึงไฟล์ MP4 จาก Colab ไม่สำเร็จ (HTTP ${dlRes.status})`);
+    }
+    const blob = await dlRes.blob();
+    if (blob.size < 1024) {
+      throw new ColabUnavailableError('ไฟล์ MP4 จาก Colab ไม่สมบูรณ์');
+    }
+
+    onProgress({
+      pct: 100,
+      frame: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+      totalFrames: Math.max(1, Math.round(payload.durationSec * payload.fps)),
+      renderFps: 0,
+      etaSec: 0,
+      message: `เรนเดอร์ผ่าน Colab GPU (${health.gpu} · ${health.encoder}) เสร็จสมบูรณ์!`,
+      gpu: health.gpu,
+      encoder: health.encoder,
+    });
+
+    return {
+      blob: new Blob([blob], { type: 'video/mp4' }),
+      gpu: health.gpu,
+      encoder: health.encoder,
+    };
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export function generateColabServerPython(): string {
+  return `import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import cv2
+import librosa
+import numpy as np
+from scipy.ndimage import gaussian_filter1d
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+try:
+    import torch
+    HAS_CUDA = bool(torch.cuda.is_available())
+except Exception:
+    HAS_CUDA = False
+
+
+def detect_gpu_and_encoder():
+    gpu_name = "Colab CPU"
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="ignore").strip()
+        if out:
+            gpu_name = out.splitlines()[0].strip()
+    except Exception:
+        pass
+
+    # Probe hardware NVENC (works on L4 / T4; A100 has no NVENC silicon so it falls back to fast multi-core libx264)
+    encoder = "libx264"
+    try:
+        probe = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                "-c:v", "h264_nvenc", "-f", "null", "-"
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if probe.returncode == 0:
+            encoder = "h264_nvenc"
+    except Exception:
+        pass
+
+    return gpu_name, encoder
+
+
+GPU_NAME, VIDEO_ENCODER = detect_gpu_and_encoder()
+print(f"[MixImage Colab GPU] Detected GPU: {GPU_NAME} | Encoder: {VIDEO_ENCODER} | CUDA: {HAS_CUDA}")
+
+app = FastAPI(title="MixImage Studio Colab GPU Renderer")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+def hex_to_bgr(hex_str, fallback=(255, 240, 0)):
+    if not isinstance(hex_str, str):
+        return fallback
+    clean = hex_str.strip().lstrip("#")
+    if len(clean) == 3:
+        clean = "".join(ch * 2 for ch in clean)
+    if len(clean) == 6:
+        try:
+            r = int(clean[0:2], 16)
+            g = int(clean[2:4], 16)
+            b = int(clean[4:6], 16)
+            return (b, g, r)
+        except Exception:
+            return fallback
+    return fallback
+
+
+def lerp_bgr(c1, c2, t):
+    t = max(0.0, min(1.0, float(t)))
+    return (
+        int(round(c1[0] * (1.0 - t) + c2[0] * t)),
+        int(round(c1[1] * (1.0 - t) + c2[1] * t)),
+        int(round(c1[2] * (1.0 - t) + c2[2] * t)),
+    )
+
+
+def sample_color3_bgr(c1, c_mid, c2, u):
+    u = max(0.0, min(1.0, float(u)))
+    if u <= 0.5:
+        return lerp_bgr(c1, c_mid, u * 2.0)
+    return lerp_bgr(c_mid, c2, (u - 0.5) * 2.0)
+
+
+def fit_frame_to_canvas(img, target_w, target_h, fit_mode):
+    ih, iw = img.shape[:2]
+    if iw <= 0 or ih <= 0:
+        return np.zeros((target_h, target_w, 3), dtype=np.uint8)
+
+    # Studio dark radial-style backdrop
+    canvas = np.full((target_h, target_w, 3), (18, 12, 8), dtype=np.uint8)
+
+    if fit_mode == "cover":
+        scale = max(target_w / iw, target_h / ih)
+        nw, nh = max(2, int(round(iw * scale))), max(2, int(round(ih * scale)))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        x0 = (nw - target_w) // 2
+        y0 = (nh - target_h) // 2
+        return resized[y0:y0 + target_h, x0:x0 + target_w].copy()
+
+    if fit_mode == "blur_pad":
+        scale_c = max(target_w / iw, target_h / ih)
+        nw_c, nh_c = max(2, int(round(iw * scale_c))), max(2, int(round(ih * scale_c)))
+        bg_small = cv2.resize(img, (max(48, target_w // 12), max(48, target_h // 12)), interpolation=cv2.INTER_AREA)
+        bg_blur = cv2.resize(bg_small, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        canvas = (bg_blur.astype(np.float32) * 0.45).astype(np.uint8)
+        scale_f = min(target_w / iw, target_h / ih)
+    else:
+        # center fit
+        scale_f = min(target_w / iw, target_h / ih) * 0.88
+
+    nw, nh = max(2, int(round(iw * scale_f))), max(2, int(round(ih * scale_f)))
+    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if scale_f < 1 else cv2.INTER_LINEAR)
+    x0 = (target_w - nw) // 2
+    y0 = (target_h - nh) // 2
+    canvas[y0:y0 + nh, x0:x0 + nw] = resized
+    return canvas
+
+
+def analyze_audio(audio_path, fps, duration_sec, n_bars=64):
+    y, sr = librosa.load(audio_path, sr=22050, mono=True)
+    if len(y) == 0:
+        y = np.zeros(int(sr * max(1.0, duration_sec)), dtype=np.float32)
+    total_frames = max(1, int(round(duration_sec * fps)))
+    hop = max(64, int(round(sr / fps)))
+
+    # 1. STFT Bass (20Hz-150Hz) + RMS Amp Envelope
+    n_fft = 2048
+    stft_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    bass_mask = (freqs >= 20) & (freqs <= 150)
+    bass_raw = stft_mag[bass_mask].mean(axis=0) if np.any(bass_mask) else np.zeros(stft_mag.shape[1])
+
+    rms_raw = librosa.feature.rms(y=y, frame_length=n_fft, hop_length=hop)[0]
+
+    mel = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=n_fft, hop_length=hop, n_mels=n_bars, fmin=30, fmax=min(11000, sr // 2))
+    mel_db = librosa.power_to_db(mel, ref=np.max)
+    mel_norm = np.clip((mel_db + 42.0) / 42.0, 0.0, 1.0) ** 1.15
+
+    # Resample time axis cleanly to exact total_frames
+    src_t = np.linspace(0.0, 1.0, num=max(1, len(bass_raw)))
+    dst_t = np.linspace(0.0, 1.0, num=total_frames)
+    bass_env = np.interp(dst_t, src_t, bass_raw / (bass_raw.max() + 1e-8))
+    bass_env = gaussian_filter1d(np.clip(bass_env, 0.0, 1.0) ** 1.35, sigma=max(0.8, fps / 35.0))
+
+    amp_env = np.interp(dst_t, np.linspace(0.0, 1.0, num=max(1, len(rms_raw))), rms_raw / (rms_raw.max() + 1e-8))
+    amp_env = gaussian_filter1d(np.clip(amp_env, 0.0, 1.0) ** 0.72, sigma=max(0.8, fps / 35.0))
+
+    mel_frames = np.zeros((n_bars, total_frames), dtype=np.float32)
+    src_mt = np.linspace(0.0, 1.0, num=max(1, mel_norm.shape[1]))
+    for b in range(n_bars):
+        row = np.interp(dst_t, src_mt, mel_norm[b])
+        mel_frames[b] = gaussian_filter1d(row, sigma=max(0.8, fps / 30.0))
+
+    return bass_env.astype(np.float32), amp_env.astype(np.float32), mel_frames
+
+
+def build_profile(spec_col, count, is_time_mode, smooth_passes=3):
+    if is_time_mode:
+        u = np.linspace(0.0, len(spec_col) - 1, count)
+        vals = np.interp(u, np.arange(len(spec_col)), spec_col)
+        edge = np.minimum(np.linspace(0.0, 1.0, count), np.linspace(1.0, 0.0, count))
+        fade = np.where(edge < 0.06, edge / 0.06, 1.0)
+        vals = vals * fade
+    else:
+        half = (count + 1) // 2
+        d = np.linspace(0.0, 1.0, half)
+        band_pos = np.clip((d ** 0.9) * 0.86, 0.0, 0.95) * (len(spec_col) - 1)
+        half_vals = np.interp(band_pos, np.arange(len(spec_col)), spec_col)
+        half_vals *= np.cos(d * math.pi * 0.5) ** 0.72
+        vals = np.zeros(count, dtype=np.float32)
+        for i in range(half):
+            v = half_vals[half - 1 - i]
+            vals[i] = v
+            vals[count - 1 - i] = v
+
+    for _ in range(smooth_passes):
+        vals = gaussian_filter1d(vals, sigma=0.85)
+    return np.clip(vals, 0.0, 1.0)
+
+
+def apply_bass_zoom(base_bgr, bass_val, intensity):
+    if intensity <= 0.001 or bass_val <= 0.02:
+        return base_bgr.copy()
+    h, w = base_bgr.shape[:2]
+    p = min(1.0, max(0.0, float(bass_val)))
+    smooth_p = p * p * (3.0 - 2.0 * p)
+    zoom = 1.0 + (smooth_p ** 1.4) * 0.048 * float(intensity)
+    if zoom <= 1.0005:
+        return base_bgr.copy()
+
+    crop_w = max(2, int(round(w / zoom)))
+    crop_h = max(2, int(round(h / zoom)))
+    x0 = (w - crop_w) // 2
+    y0 = (h - crop_h) // 2
+    zoomed = cv2.resize(base_bgr[y0:y0 + crop_h, x0:x0 + crop_w], (w, h), interpolation=cv2.INTER_LINEAR)
+
+    if smooth_p > 0.12:
+        bloom_a = min(0.20, (smooth_p ** 2.2) * 0.25 * float(intensity))
+        if bloom_a > 0.008:
+            zoomed = cv2.addWeighted(zoomed, 1.0 + bloom_a, zoomed, 0.0, 0)
+    return zoomed
+
+
+def draw_waveform_overlay(frame_bgr, spec_col, cfg, progress, time_sec):
+    h, w = frame_bgr.shape[:2]
+    layout = cfg.get("waveformLayout") or {}
+    opacity = float(layout.get("opacity", 1.0))
+    if not cfg.get("showWaveform", True) or opacity <= 0.005:
+        return frame_bgr
+
+    pos_x = float(layout.get("posX", 0.5))
+    pos_y = float(layout.get("posY", 0.82))
+    scale = float(layout.get("scale", 1.0))
+    scale_x = float(layout.get("scaleX", scale))
+    scale_y = float(layout.get("scaleY", scale))
+    anim_mode = str(layout.get("animationMode", "spectrum"))
+    is_time_mode = anim_mode in ("recorder", "timeline")
+    style = str(cfg.get("style", "bars_3d"))
+
+    cmix = cfg.get("colorMix") or {}
+    c1 = hex_to_bgr(cmix.get("c1", "#00F0FF"), (255, 240, 0))
+    c_mid = hex_to_bgr(cmix.get("c2", "#8A2BE2"), (226, 43, 138))
+    c2 = hex_to_bgr(cmix.get("c3", "#FF00A0"), (160, 0, 255))
+
+    ax = int(round(w * pos_x))
+    ay = int(round(h * pos_y))
+    span_w = w * 0.84 * scale_x
+    wf_h = h * scale_y
+    x_start = ax - span_w * 0.5
+    x_end = ax + span_w * 0.5
+    sf = min(w, h) / 1080.0
+
+    overlay = np.zeros((h, w, 3), dtype=np.uint8)
+
+    # Bar / Capsule / EQ styles
+    if style in ("bars_3d", "layered_fluid", "prism_peaks", "mirror_needles", "silk_aura", "dj_club_eq", "seismic_line", "pixel_grid", "double_flame", "dot_halftone"):
+        count_map = {
+            "bars_3d": 36, "layered_fluid": 31, "prism_peaks": 35, "mirror_needles": 76,
+            "silk_aura": 97, "dj_club_eq": 31, "seismic_line": 18, "pixel_grid": 44,
+            "double_flame": 48, "dot_halftone": 48,
+        }
+        count = count_map.get(style, 36)
+        prof = build_profile(spec_col, count, is_time_mode, smooth_passes=3 if style == "silk_aura" else 2)
+        step = span_w / max(1, count)
+        max_hh = wf_h * 0.175
+        bar_w = max(2, int(round(step * (0.62 if style in ("bars_3d", "prism_peaks", "dj_club_eq", "seismic_line") else 0.48))))
+
+        for i in range(count):
+            u = i / max(1, count - 1)
+            col = sample_color3_bgr(c1, c_mid, c2, u) if is_time_mode else sample_color3_bgr(c2, c_mid, c1, 1.0 - abs(u - 0.5) * 2.0)
+            cx = int(round(x_start + (i + 0.5) * step))
+            hh = max(int(round(3 * sf)), int(round(prof[i] * max_hh)))
+            if style in ("bars_3d", "dj_club_eq", "seismic_line"):
+                cv2.line(overlay, (cx, ay), (cx, ay - hh), col, bar_w, cv2.LINE_AA)
+                cv2.line(overlay, (cx, ay + int(4 * sf)), (cx, ay + int(4 * sf) + int(hh * 0.45)), lerp_bgr(col, (0, 0, 0), 0.62), bar_w, cv2.LINE_AA)
+                if style in ("dj_club_eq", "seismic_line"):
+                    cv2.circle(overlay, (cx, ay - hh - int(9 * sf)), max(2, bar_w // 3), (255, 255, 255), -1, cv2.LINE_AA)
+            elif style == "prism_peaks":
+                gap = max(3, int(round(4 * sf)))
+                cv2.line(overlay, (cx, ay - gap), (cx, ay - gap - hh), col, bar_w, cv2.LINE_AA)
+                cv2.line(overlay, (cx, ay + gap), (cx, ay + gap + hh), col, bar_w, cv2.LINE_AA)
+                cv2.circle(overlay, (cx, ay - gap - hh - int(6 * sf)), max(2, bar_w // 4), (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(overlay, (cx, ay + gap + hh + int(6 * sf)), max(2, bar_w // 4), (255, 255, 255), -1, cv2.LINE_AA)
+            else:
+                cv2.line(overlay, (cx, ay - hh), (cx, ay + hh), col, bar_w, cv2.LINE_AA)
+                if hh > 8:
+                    cv2.line(overlay, (cx, ay - int(hh * 0.3)), (cx, ay + int(hh * 0.3)), lerp_bgr(col, (255, 255, 255), 0.55), max(1, bar_w // 2), cv2.LINE_AA)
+    elif style == "smooth_osc" and is_time_mode:
+        # WaveVisual Recorder-style / Timeline oscillating ribbon
+        pts = 220
+        prof = build_profile(spec_col, pts, True, smooth_passes=2)
+        max_amp = wf_h * 0.175
+        cv2.line(overlay, (int(x_start), ay), (int(x_end), ay), lerp_bgr(c_mid, (0, 0, 0), 0.65), max(1, int(round(1.5 * sf))), cv2.LINE_AA)
+        coords = []
+        for i in range(pts):
+            u = i / (pts - 1)
+            px = int(round(x_start + u * span_w))
+            phase_rad = (time_sec - (1.0 - u) * 3.0) * math.pi * 2.0 * 7.5 if anim_mode == "recorder" else u * math.pi * 2.0 * 22.5
+            py = int(round(ay + math.sin(phase_rad) * max(0.03, float(prof[i])) * max_amp))
+            coords.append((px, py))
+        for i in range(len(coords) - 1):
+            u = i / max(1, len(coords) - 2)
+            col = sample_color3_bgr(c1, c_mid, c2, u)
+            cv2.line(overlay, coords[i], coords[i + 1], col, max(2, int(round(3.4 * sf))), cv2.LINE_AA)
+    else:
+        # Smooth symmetric/linear ribbon & mirror envelope styles (smooth_osc, brush_spectrum, harmonic_waves, triple_sine, dj_dual_deck, dj_liquid_plasma, dj_pulse_horizon, dj_vinyl_arc, dot_mountains, mesh_ribbon)
+        pts = 96
+        prof = build_profile(spec_col, pts, is_time_mode, smooth_passes=4)
+        max_amp = wf_h * 0.175
+        top_pts = []
+        bot_pts = []
+        bot_ratio = 0.55 if style == "dj_pulse_horizon" else 1.0
+        for i in range(pts):
+            u = i / (pts - 1)
+            px = int(round(x_start + u * span_w))
+            amp = max(int(round(2 * sf)), int(round(prof[i] * max_amp)))
+            top_pts.append([px, ay - amp])
+            bot_pts.append([px, ay + int(round(amp * bot_ratio))])
+
+        poly = np.array(top_pts + bot_pts[::-1], dtype=np.int32)
+        fill_layer = np.zeros_like(overlay)
+        cv2.fillPoly(fill_layer, [poly], lerp_bgr(c1, c_mid, 0.5))
+        overlay = cv2.addWeighted(overlay, 1.0, fill_layer, 0.38, 0)
+
+        for i in range(pts - 1):
+            u = i / max(1, pts - 2)
+            col = sample_color3_bgr(c1, c_mid, c2, u) if is_time_mode else sample_color3_bgr(c2, c_mid, c1, 1.0 - abs(u - 0.5) * 2.0)
+            cv2.line(overlay, tuple(top_pts[i]), tuple(top_pts[i + 1]), col, max(2, int(round(3.4 * sf))), cv2.LINE_AA)
+            cv2.line(overlay, tuple(bot_pts[i]), tuple(bot_pts[i + 1]), col, max(2, int(round(2.8 * sf))), cv2.LINE_AA)
+        cv2.line(overlay, (int(x_start), ay), (int(x_end), ay), (245, 250, 255), max(1, int(round(2.0 * sf))), cv2.LINE_AA)
+
+    # Timeline mode progress dimming + playhead
+    if anim_mode == "timeline":
+        ph_x = int(round(x_start + min(1.0, max(0.0, progress)) * span_w))
+        ph_x_clamped = max(0, min(w, ph_x))
+        if ph_x_clamped < w:
+            overlay[:, ph_x_clamped:] = (overlay[:, ph_x_clamped:].astype(np.float32) * 0.30).astype(np.uint8)
+        head_h = max(20, int(round(wf_h * 0.16)))
+        cv2.line(overlay, (ph_x_clamped, max(0, ay - head_h)), (ph_x_clamped, min(h - 1, ay + head_h)), (255, 255, 255), max(2, int(round(2.6 * sf))), cv2.LINE_AA)
+
+    # Fast 2-stage hardware-like bilinear pyramid bloom
+    small_w = max(64, w // 4)
+    small_h = max(64, h // 4)
+    tiny_w = max(32, w // 10)
+    tiny_h = max(32, h // 10)
+    med_glow = cv2.resize(cv2.resize(overlay, (small_w, small_h), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_LINEAR)
+    wide_glow = cv2.resize(cv2.resize(med_glow, (tiny_w, tiny_h), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_LINEAR)
+
+    combined_glow = cv2.addWeighted(overlay, 0.90 * opacity, med_glow, 0.58 * opacity, 0)
+    combined_glow = cv2.addWeighted(combined_glow, 1.0, wide_glow, 0.72 * opacity, 0)
+    return cv2.add(frame_bgr, combined_glow)
+
+
+def run_render_job(job_id, work_dir, media_path, audio_path, cfg):
+    out_mp4 = os.path.join(work_dir, "output.mp4")
+    proc = None
+    cap = None
+    try:
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "analyzing"
+            JOBS[job_id]["message"] = f"กำลังวิเคราะห์เสียงบน {GPU_NAME}..."
+            JOBS[job_id]["progress"] = 8
+
+        w = int(cfg.get("width", 1920))
+        h = int(cfg.get("height", 1080))
+        fps = int(cfg.get("fps", 60))
+        duration_sec = float(cfg.get("durationSec", 16.0))
+        fit_mode = str(cfg.get("fitMode", "cover"))
+        bass_intensity = float(cfg.get("bassIntensity", 1.0))
+        media_type = str(cfg.get("mediaType", "image"))
+        loop_mode = str(cfg.get("videoLoopMode", "repeat"))
+        video_speed = float(cfg.get("videoSpeed", 1.0))
+        layout = cfg.get("waveformLayout") or {}
+        anim_mode = str(layout.get("animationMode", "spectrum"))
+
+        bass_env, amp_env, mel_frames = analyze_audio(audio_path, fps, duration_sec, n_bars=64)
+        total_frames = len(bass_env)
+
+        base_img = None
+        loop_frames = []
+        if media_type == "video":
+            cap = cv2.VideoCapture(media_path)
+            while True:
+                ok, frm = cap.read()
+                if not ok:
+                    break
+                loop_frames.append(fit_frame_to_canvas(frm, w, h, fit_mode))
+                if len(loop_frames) >= 1800:
+                    break
+            cap.release()
+            cap = None
+            if not loop_frames:
+                base_img = np.zeros((h, w, 3), dtype=np.uint8)
+        else:
+            raw_img = cv2.imread(media_path, cv2.IMREAD_COLOR)
+            if raw_img is None:
+                raise RuntimeError("อ่านไฟล์รูปภาพบน Colab ไม่สำเร็จ")
+            base_img = fit_frame_to_canvas(raw_img, w, h, fit_mode)
+
+        with JOBS_LOCK:
+            if JOBS[job_id]["cancel_event"].is_set():
+                JOBS[job_id]["status"] = "cancelled"
+                return
+            JOBS[job_id]["status"] = "rendering"
+            JOBS[job_id]["totalFrames"] = total_frames
+            JOBS[job_id]["message"] = f"กำลังเรนเดอร์บน {GPU_NAME} ({VIDEO_ENCODER})..."
+
+        ffmpeg_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-s", f"{w}x{h}", "-pix_fmt", "bgr24", "-r", str(fps),
+            "-i", "-",
+            "-i", audio_path,
+            "-map", "0:v:0", "-map", "1:a:0",
+        ]
+        if VIDEO_ENCODER == "h264_nvenc":
+            ffmpeg_cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "8M", "-maxrate", "12M", "-pix_fmt", "yuv420p"]
+        else:
+            ffmpeg_cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", "0", "-pix_fmt", "yuv420p"]
+        ffmpeg_cmd += ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", out_mp4]
+
+        proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+        t_start = time.time()
+        window_frames = max(12.0, fps * 3.0)
+
+        # Precompute timeline overview buckets if needed
+        timeline_col = None
+        if anim_mode == "timeline":
+            idx_bins = np.linspace(0, max(0, len(amp_env) - 1), 64)
+            timeline_col = np.interp(idx_bins, np.arange(len(amp_env)), amp_env).astype(np.float32)
+
+        n_loop = len(loop_frames)
+        for f in range(total_frames):
+            if f % 30 == 0:
+                with JOBS_LOCK:
+                    if JOBS[job_id]["cancel_event"].is_set():
+                        JOBS[job_id]["status"] = "cancelled"
+                        proc.kill()
+                        return
+
+            if n_loop > 0:
+                scaled_idx = f * max(0.25, min(4.0, video_speed))
+                if loop_mode == "pingpong" and n_loop > 1:
+                    cycle = (n_loop - 1) * 2
+                    pos = scaled_idx % cycle
+                    l_idx = int(round(pos if pos <= (n_loop - 1) else cycle - pos))
+                else:
+                    l_idx = int(scaled_idx) % n_loop
+                src_frame = loop_frames[l_idx]
+            else:
+                src_frame = base_img
+
+            frame = apply_bass_zoom(src_frame, bass_env[f], bass_intensity)
+
+            if anim_mode == "recorder":
+                u_arr = np.linspace(0.0, 1.0, 64)
+                sample_f = f - (1.0 - u_arr) * window_frames
+                spec_col = np.where(sample_f < 0, 0.0, np.interp(np.clip(sample_f, 0, len(amp_env) - 1), np.arange(len(amp_env)), amp_env)).astype(np.float32)
+            elif anim_mode == "timeline":
+                spec_col = timeline_col
+            else:
+                spec_col = mel_frames[:, f]
+
+            progress_ratio = f / max(1, total_frames - 1)
+            frame = draw_waveform_overlay(frame, spec_col, cfg, progress_ratio, f / max(1, fps))
+            proc.stdin.write(frame.tobytes())
+
+            if f == 0 or f % 30 == 0 or f == total_frames - 1:
+                elapsed = max(0.05, time.time() - t_start)
+                rfps = (f + 1) / elapsed
+                eta = max(0.0, (total_frames - f - 1) / max(1.0, rfps))
+                pct = min(96, int(10 + ((f + 1) / total_frames) * 86))
+                with JOBS_LOCK:
+                    JOBS[job_id].update({
+                        "progress": pct,
+                        "frame": f + 1,
+                        "renderFps": round(rfps, 1),
+                        "etaSec": round(eta, 1),
+                        "message": f"Colab {GPU_NAME} ({VIDEO_ENCODER}) · เฟรม {f + 1:,}/{total_frames:,} · {rfps:.0f} fps · เหลือ ~{int(eta)} วิ",
+                    })
+
+        proc.stdin.close()
+        rc = proc.wait()
+        if rc != 0 or not os.path.exists(out_mp4):
+            raise RuntimeError(f"FFmpeg จบการทำงานผิดพลาด (code={rc})")
+
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "done"
+            JOBS[job_id]["progress"] = 100
+            JOBS[job_id]["output_path"] = out_mp4
+            JOBS[job_id]["message"] = f"เรนเดอร์เสร็จแล้วบน {GPU_NAME}!"
+    except Exception as exc:
+        if proc and proc.poll() is None:
+            proc.kill()
+        if cap:
+            cap.release()
+        with JOBS_LOCK:
+            if job_id in JOBS and JOBS[job_id]["status"] != "cancelled":
+                JOBS[job_id]["status"] = "error"
+                JOBS[job_id]["error"] = str(exc)
+
+
+@app.get("/health")
+def health():
+    with JOBS_LOCK:
+        active = sum(1 for j in JOBS.values() if j["status"] in ("queued", "analyzing", "rendering"))
+    return {"ok": True, "gpu": GPU_NAME, "encoder": VIDEO_ENCODER, "cuda": HAS_CUDA, "activeJobs": active}
+
+
+@app.post("/render/start")
+async def start_render(
+    media: UploadFile = File(...),
+    audio: UploadFile = File(...),
+    config: str = Form(...),
+):
+    try:
+        cfg = json.loads(config)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid config JSON: {exc}")
+
+    job_id = uuid.uuid4().hex[:12]
+    work_dir = tempfile.mkdtemp(prefix=f"miximage_{job_id}_")
+    media_ext = Path(media.filename or "media.png").suffix or ".png"
+    audio_ext = Path(audio.filename or "audio.wav").suffix or ".wav"
+    media_path = os.path.join(work_dir, f"media{media_ext}")
+    audio_path = os.path.join(work_dir, f"audio{audio_ext}")
+
+    with open(media_path, "wb") as f:
+        shutil.copyfileobj(media.file, f)
+    with open(audio_path, "wb") as f:
+        shutil.copyfileobj(audio.file, f)
+
+    with JOBS_LOCK:
+        JOBS[job_id] = {
+            "jobId": job_id,
+            "status": "queued",
+            "progress": 5,
+            "frame": 0,
+            "totalFrames": 0,
+            "renderFps": 0,
+            "etaSec": 0,
+            "message": "รับไฟล์เข้าคิว Colab GPU แล้ว...",
+            "error": None,
+            "gpu": GPU_NAME,
+            "encoder": VIDEO_ENCODER,
+            "work_dir": work_dir,
+            "output_path": None,
+            "cancel_event": threading.Event(),
+        }
+
+    t = threading.Thread(
+        target=run_render_job,
+        args=(job_id, work_dir, media_path, audio_path, cfg),
+        daemon=True,
+    )
+    t.start()
+    return {"jobId": job_id, "gpu": GPU_NAME, "encoder": VIDEO_ENCODER}
+
+
+@app.get("/render/status/{job_id}")
+def get_status(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {
+            "jobId": job["jobId"],
+            "status": job["status"],
+            "progress": job["progress"],
+            "frame": job["frame"],
+            "totalFrames": job["totalFrames"],
+            "renderFps": job["renderFps"],
+            "etaSec": job["etaSec"],
+            "message": job["message"],
+            "error": job["error"],
+            "gpu": job["gpu"],
+            "encoder": job["encoder"],
+        }
+
+
+@app.post("/render/cancel/{job_id}")
+def cancel_job(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return {"ok": False}
+        job["cancel_event"].set()
+        return {"ok": True}
+
+
+def _cleanup_job(job_id: str, work_dir: str):
+    shutil.rmtree(work_dir, ignore_errors=True)
+    with JOBS_LOCK:
+        JOBS.pop(job_id, None)
+
+
+@app.get("/render/result/{job_id}")
+def get_result(job_id: str, background_tasks: BackgroundTasks):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["status"] != "done" or not job["output_path"]:
+            raise HTTPException(status_code=404, detail="Rendered file not ready")
+        out_mp4 = job["output_path"]
+        work_dir = job["work_dir"]
+    background_tasks.add_task(_cleanup_job, job_id, work_dir)
+    return FileResponse(out_mp4, media_type="video/mp4", filename="miximage_colab_render.mp4")
+`;
+}
+
+export function generateColabNotebookJson(): string {
+  const serverCode = generateColabServerPython();
+  const cell1Lines = [
+    '# 🚀 MixImage Studio — Google Colab GPU Render Server (L4 / T4 / A100 Auto-Detect)\n',
+    '# 1) ไปที่เมนู Runtime -> Change runtime type -> เลือก L4 GPU (แนะนำสุด: มี NVENC แปลง MP4 ไวมาก + ประหยัดโควตากว่า A100)\n',
+    '#    หรือเลือก T4 GPU / A100 GPU ก็ได้ ระบบจะตรวจจับตัวเข้ารหัสให้อัตโนมัติ\n',
+    '# 2) กดปุ่ม Play ด้านซ้ายของเซลล์นี้ รอ ~25 วินาที แล้วก๊อปปี้ลิงก์ https://....trycloudflare.com ไปวางในหน้า Export ของ MixImage Studio\n',
+    '\n',
+    '!pip -q install fastapi uvicorn python-multipart opencv-python-headless librosa scipy soundfile\n',
+    '!wget -q -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared\n',
+    '\n',
+    `server_code = ${JSON.stringify(serverCode)}\n`,
+    'with open("colab_render_server.py", "w", encoding="utf-8") as f:\n',
+    '    f.write(server_code)\n',
+    '\n',
+    'import re, subprocess, time, threading\n',
+    'import uvicorn\n',
+    'import colab_render_server as srv\n',
+    '\n',
+    '# Start FastAPI server on localhost:8787\n',
+    'threading.Thread(\n',
+    '    target=lambda: uvicorn.run(srv.app, host="127.0.0.1", port=8787, log_level="warning"),\n',
+    '    daemon=True,\n',
+    ').start()\n',
+    'time.sleep(2)\n',
+    '\n',
+    '# Open public HTTPS Cloudflare Quick Tunnel (free, no signup required)\n',
+    'tunnel_proc = subprocess.Popen(\n',
+    '    ["cloudflared", "tunnel", "--url", "http://127.0.0.1:8787", "--no-autoupdate"],\n',
+    '    stdout=subprocess.PIPE,\n',
+    '    stderr=subprocess.STDOUT,\n',
+    '    text=True,\n',
+    ')\n',
+    'tunnel_url = None\n',
+    'for line in tunnel_proc.stdout:\n',
+    '    m = re.search(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com", line)\n',
+    '    if m and not tunnel_url:\n',
+    '        tunnel_url = m.group(0)\n',
+    '        print("\\n" + "=" * 68)\n',
+    '        print("🚀 MIXIMAGE STUDIO — COLAB GPU SERVER พร้อมใช้งานแล้ว!")\n',
+    '        print(f"   GPU: {srv.GPU_NAME}  |  Encoder: {srv.VIDEO_ENCODER}")\n',
+    '        print("👉 ก๊อปปี้ลิงก์ด้านล่างนี้ไปวางในหน้า Export ของเว็บ MixImage Studio:")\n',
+    '        print(f"   {tunnel_url}")\n',
+    '        print("=" * 68 + "\\n")\n',
+    '        print("(เปิดเซลล์นี้ค้างไว้ขณะเรนเดอร์ หากปิดหรือหมดโควตา เว็บจะสลับลงเครื่องให้อัตโนมัติ)")\n',
+  ];
+
+  const notebook = {
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: {
+      colab: {
+        name: 'MixImage_Studio_Colab_GPU.ipynb',
+        provenance: [],
+        gpuType: 'L4',
+      },
+      kernelspec: {
+        name: 'python3',
+        display_name: 'Python 3',
+      },
+      accelerator: 'GPU',
+    },
+    cells: [
+      {
+        cell_type: 'markdown',
+        metadata: {},
+        source: [
+          '# MixImage Studio — Colab GPU Render Server (L4 / T4 / A100)\n',
+          '\n',
+          '1. เลือกเมนู **Runtime → Change runtime type → L4 GPU** *(แนะนำสุด: มีชิป `h264_nvenc` แปลง MP4 เร็วมากและใช้โควตาน้อยกว่า A100 หลายเท่า)* หรือเลือก **T4 / A100** (รองรับอัตโนมัติทุกตัว)\n',
+          '2. กดปุ่ม **▶ Run** เซลล์ด้านล่าง แล้วคัดลอกลิงก์ `https://....trycloudflare.com` ไปวางในหน้า **ส่งออกวิดีโอ .MP4** ของ [MixImage Studio](https://miximage-by-zeroday.github.io/miximage-sync-studio/)\n',
+          '3. หากปิด Colab หรือโควตาหมด หน้าเว็บจะ **สลับมาเรนเดอร์บนเครื่องให้อัตโนมัติ**\n',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: cell1Lines,
+      },
+    ],
+  };
+
+  return JSON.stringify(notebook, null, 2);
+}

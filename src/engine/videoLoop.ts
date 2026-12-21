@@ -215,11 +215,14 @@ export interface LoopBlobFrameSampler {
 }
 
 /**
- * Decodes cached loop frame blobs on demand with a 1-slot ImageBitmap cache.
+ * Decodes cached loop frame blobs on demand with an LRU ImageBitmap cache
+ * so repeated loops avoid decoding the same JPEG frames thousands of times during export.
  */
-export function createLoopBlobFrameSampler(cache: VideoLoopFrameCache): LoopBlobFrameSampler {
-  let cachedIdx = -1;
-  let cachedBitmap: ImageBitmap | null = null;
+export function createLoopBlobFrameSampler(
+  cache: VideoLoopFrameCache,
+  maxCachedBitmaps = 120
+): LoopBlobFrameSampler {
+  const bitmapCache = new Map<number, ImageBitmap>();
 
   return {
     async getBitmapAtVideoTime(videoTime: number): Promise<ImageBitmap> {
@@ -227,23 +230,30 @@ export function createLoopBlobFrameSampler(cache: VideoLoopFrameCache): LoopBlob
         0,
         Math.min(cache.blobs.length - 1, Math.round(videoTime * cache.fps))
       );
-      if (idx === cachedIdx && cachedBitmap) {
-        return cachedBitmap;
+      const hit = bitmapCache.get(idx);
+      if (hit) {
+        // Refresh LRU order
+        bitmapCache.delete(idx);
+        bitmapCache.set(idx, hit);
+        return hit;
       }
       const nextBitmap = await createImageBitmap(cache.blobs[idx]);
-      if (cachedBitmap) {
-        cachedBitmap.close();
+      bitmapCache.set(idx, nextBitmap);
+      if (bitmapCache.size > maxCachedBitmaps) {
+        const oldestKey = bitmapCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldBmp = bitmapCache.get(oldestKey);
+          oldBmp?.close();
+          bitmapCache.delete(oldestKey);
+        }
       }
-      cachedIdx = idx;
-      cachedBitmap = nextBitmap;
       return nextBitmap;
     },
     dispose() {
-      if (cachedBitmap) {
-        cachedBitmap.close();
-        cachedBitmap = null;
+      for (const bmp of bitmapCache.values()) {
+        bmp.close();
       }
-      cachedIdx = -1;
+      bitmapCache.clear();
     },
   };
 }

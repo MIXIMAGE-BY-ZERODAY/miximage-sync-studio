@@ -1,5 +1,15 @@
 import { Muxer, StreamTarget } from 'mp4-muxer';
 
+export interface Mp4ProgressInfo {
+  pct: number;
+  currentFrame: number;
+  totalFrames: number;
+  renderFps: number;
+  etaSec: number;
+  hardwareAcceleration: HardwareAcceleration;
+  videoCodec: string;
+}
+
 export interface OfflineMp4Config {
   width: number;
   height: number;
@@ -12,13 +22,19 @@ export interface OfflineMp4Config {
   audioSampleRate: number;
   renderCanvas: HTMLCanvasElement;
   drawFrameAt: (sec: number) => void | Promise<void>;
-  onProgress: (pct: number, currentFrame: number, totalFrames: number) => void;
+  onProgress: (
+    pct: number,
+    currentFrame: number,
+    totalFrames: number,
+    info?: Mp4ProgressInfo
+  ) => void;
   signal?: AbortSignal;
 }
 
 interface SupportedCodecs {
   videoCodec: string;
   hardwareAcceleration: HardwareAcceleration;
+  latencyMode: LatencyMode;
   audioCodec: 'aac' | 'opus';
   audioCodecString: string;
   audioSampleRate: number;
@@ -136,27 +152,35 @@ export async function probeWebCodecsMp4Support(
 
   let videoCodec: string | null = null;
   let hardwareAcceleration: HardwareAcceleration = 'no-preference';
+  let latencyMode: LatencyMode = 'realtime';
   const accelCandidates: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+  const latencyCandidates: LatencyMode[] = ['realtime', 'quality'];
 
   for (const accel of accelCandidates) {
-    for (const candidate of H264_PROFILES) {
-      try {
-        const support = await VideoEncoder.isConfigSupported({
-          codec: candidate,
-          width,
-          height,
-          bitrate: videoBitrate,
-          framerate: fps,
-          hardwareAcceleration: accel,
-        });
-        if (support.supported) {
-          videoCodec = candidate;
-          hardwareAcceleration = accel;
-          break;
+    for (const lat of latencyCandidates) {
+      for (const candidate of H264_PROFILES) {
+        try {
+          const support = await VideoEncoder.isConfigSupported({
+            codec: candidate,
+            width,
+            height,
+            bitrate: videoBitrate,
+            bitrateMode: 'variable',
+            framerate: fps,
+            hardwareAcceleration: accel,
+            latencyMode: lat,
+          });
+          if (support.supported) {
+            videoCodec = candidate;
+            hardwareAcceleration = accel;
+            latencyMode = lat;
+            break;
+          }
+        } catch {
+          // Try next H.264 profile / latency mode
         }
-      } catch {
-        // Try next H.264 profile
       }
+      if (videoCodec) break;
     }
     if (videoCodec) break;
   }
@@ -178,6 +202,7 @@ export async function probeWebCodecsMp4Support(
         return {
           videoCodec,
           hardwareAcceleration,
+          latencyMode,
           audioCodec: 'aac',
           audioCodecString: 'mp4a.40.2',
           audioSampleRate: sr,
@@ -201,6 +226,7 @@ export async function probeWebCodecsMp4Support(
         return {
           videoCodec,
           hardwareAcceleration,
+          latencyMode,
           audioCodec: 'opus',
           audioCodecString: 'opus',
           audioSampleRate: sr,
@@ -419,8 +445,10 @@ export async function exportVideoWithWebCodecs(
       width,
       height,
       bitrate: videoBitrate,
+      bitrateMode: 'variable',
       framerate: fps,
       hardwareAcceleration: codecs.hardwareAcceleration,
+      latencyMode: codecs.latencyMode,
     });
 
     audioEncoder.configure({
@@ -483,6 +511,7 @@ export async function exportVideoWithWebCodecs(
     const totalFrames = Math.max(1, Math.round(durationSec * fps));
     const frameDurationUs = Math.round((1 / fps) * 1_000_000);
     const keyframeInterval = Math.max(1, fps * 2);
+    const renderStartMs = performance.now();
     let lastProgressUpdateMs = 0;
 
     for (let f = 0; f < totalFrames; f++) {
@@ -510,11 +539,23 @@ export async function exportVideoWithWebCodecs(
       if (
         f === 0 ||
         f === totalFrames - 1 ||
-        now - lastProgressUpdateMs >= 500
+        now - lastProgressUpdateMs >= 400
       ) {
         lastProgressUpdateMs = now;
-        const pct = Math.min(97, Math.floor(((f + 1) / totalFrames) * 96));
-        onProgress(pct, f + 1, totalFrames);
+        const doneFrames = f + 1;
+        const elapsedSec = Math.max(0.05, (now - renderStartMs) / 1000);
+        const renderFps = doneFrames / elapsedSec;
+        const etaSec = Math.max(0, (totalFrames - doneFrames) / Math.max(1, renderFps));
+        const pct = Math.min(97, Math.floor((doneFrames / totalFrames) * 96));
+        onProgress(pct, doneFrames, totalFrames, {
+          pct,
+          currentFrame: doneFrames,
+          totalFrames,
+          renderFps,
+          etaSec,
+          hardwareAcceleration: codecs.hardwareAcceleration,
+          videoCodec: codecs.videoCodec,
+        });
         await sleepMs(0);
       }
     }

@@ -1,0 +1,82 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  COLAB_GITHUB_NOTEBOOK_URL,
+  ColabUnavailableError,
+  checkColabHealth,
+  generateColabNotebookJson,
+  generateColabServerPython,
+  normalizeColabUrl,
+} from './colabBridge';
+
+test('normalizeColabUrl trims whitespace, strips trailing slashes, and prepends https://', () => {
+  assert.equal(normalizeColabUrl(''), '');
+  assert.equal(normalizeColabUrl('   '), '');
+  assert.equal(
+    normalizeColabUrl('  abc-123.trycloudflare.com///  '),
+    'https://abc-123.trycloudflare.com'
+  );
+  assert.equal(
+    normalizeColabUrl('https://xyz.trycloudflare.com/'),
+    'https://xyz.trycloudflare.com'
+  );
+  assert.equal(
+    normalizeColabUrl('http://127.0.0.1:8765/'),
+    'http://127.0.0.1:8765'
+  );
+});
+
+test('checkColabHealth returns ok:false immediately for blank URL', async () => {
+  const res = await checkColabHealth('   ');
+  assert.equal(res.ok, false);
+  assert.equal(res.cuda, false);
+  assert.ok(res.error && res.error.length > 0);
+});
+
+test('ColabUnavailableError exposes distinct class and error name', () => {
+  const err = new ColabUnavailableError('GPU quota exhausted');
+  assert.ok(err instanceof Error);
+  assert.ok(err instanceof ColabUnavailableError);
+  assert.equal(err.name, 'ColabUnavailableError');
+  assert.equal(err.message, 'GPU quota exhausted');
+});
+
+test('generateColabServerPython includes async job endpoints and NVENC -> libx264 fallback', () => {
+  const py = generateColabServerPython();
+  assert.ok(py.includes('/health'));
+  assert.ok(py.includes('/render/start'));
+  assert.ok(py.includes('/render/status/'));
+  assert.ok(py.includes('/render/result/'));
+  assert.ok(py.includes('/render/cancel/'));
+  assert.ok(py.includes('h264_nvenc'));
+  assert.ok(py.includes('libx264'));
+  assert.ok(py.includes('CORSMiddleware'));
+  assert.ok(py.includes('allow_origins=["*"]'));
+});
+
+test('generateColabNotebookJson produces valid nbformat 4 notebook matching disk copy', () => {
+  const nbJson = generateColabNotebookJson();
+  const nb = JSON.parse(nbJson) as {
+    nbformat: number;
+    metadata?: { colab?: { machine_shape?: string }; accelerator?: string; gpuClass?: string };
+    cells: Array<{ cell_type: string; source: string[] }>;
+  };
+
+  assert.equal(nb.nbformat, 4);
+  assert.equal(nb.metadata?.accelerator, 'GPU');
+  assert.ok(Array.isArray(nb.cells) && nb.cells.length >= 2);
+
+  const combinedSource = nb.cells.map((c) => c.source.join('')).join('\n');
+  assert.ok(combinedSource.includes('trycloudflare.com'));
+  assert.ok(combinedSource.includes('colab_render_server.py'));
+  assert.ok(combinedSource.includes('h264_nvenc'));
+  assert.ok(COLAB_GITHUB_NOTEBOOK_URL.includes('colab/MixImage_Studio_Colab_GPU.ipynb'));
+
+  const diskPath = path.resolve(process.cwd(), 'colab/MixImage_Studio_Colab_GPU.ipynb');
+  assert.ok(fs.existsSync(diskPath), 'colab/MixImage_Studio_Colab_GPU.ipynb should exist on disk');
+  const diskNb = JSON.parse(fs.readFileSync(diskPath, 'utf8'));
+  assert.equal(diskNb.nbformat, 4);
+  assert.equal(diskNb.cells.length, nb.cells.length);
+});

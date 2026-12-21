@@ -1065,7 +1065,23 @@ function StudioWorkspace() {
     setWaveformLayout(getDefaultWaveformLayout(style));
   }, [style]);
 
-  const handleOpenRenderModal = useCallback(() => setIsRenderModalOpen(true), []);
+  const handleOpenRenderModal = useCallback(() => {
+    // Pause live preview playback so export gets full GPU/CPU bandwidth
+    if (playStateRef.current.isPlaying) {
+      const wallPos =
+        playStateRef.current.offsetSec +
+        (performance.now() - playStateRef.current.startedAtPerfTime) / 1000;
+      stopAudioSource();
+      if (loadedVideo && !loadedVideo.paused) {
+        loadedVideo.pause();
+      }
+      playStateRef.current.isPlaying = false;
+      playStateRef.current.offsetSec = Math.min(wallPos, effectiveDuration);
+      setIsPlaying(false);
+      setCurrentTime(playStateRef.current.offsetSec);
+    }
+    setIsRenderModalOpen(true);
+  }, [effectiveDuration, loadedVideo, stopAudioSource]);
   const handleCloseRenderModal = useCallback(() => setIsRenderModalOpen(false), []);
   const handleOpenGoogleDrive = useCallback(() => setActiveTab('drive'), []);
 
